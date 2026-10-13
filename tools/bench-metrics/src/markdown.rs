@@ -52,10 +52,28 @@ pub(crate) fn table(gauges: &[Gauge]) -> String {
     table.to_string()
 }
 
-/// Render the runs of the Etherlink lifecycle benchmark as a markdown table, one row per run.
+/// Render the runs of the Etherlink lifecycle benchmark as markdown tables, one for each way of
+/// committing, in the order of the runs.
+pub(crate) fn etherlink_tables(runs: &[EtherlinkRun]) -> String {
+    let tables: Vec<String> = runs
+        .chunk_by(|a, b| a.async_commits == b.async_commits)
+        .map(|runs| {
+            let heading = if runs[0].async_commits {
+                "Asynchronous commits"
+            } else {
+                "Full commits"
+            };
+            format!("**{heading}**\n\n{}", etherlink_table(runs))
+        })
+        .collect();
+
+    tables.join("\n\n")
+}
+
+/// Render runs of the Etherlink lifecycle benchmark as a markdown table, one row per run.
 ///
 /// Timings are the means over the run's measured blocks, in milliseconds.
-pub(crate) fn etherlink_table(runs: &[EtherlinkRun]) -> String {
+fn etherlink_table(runs: &[EtherlinkRun]) -> String {
     let mut table = Table::new();
     table.load_style(ASCII_MARKDOWN);
 
@@ -117,12 +135,15 @@ mod tests {
         }
     }
 
-    /// Each run is a row naming its configuration, with the throughput in bold.
-    #[test]
-    fn etherlink_table_has_a_row_per_run() {
-        let run = |transactions_per_block, zipf_exponent| EtherlinkRun {
+    fn etherlink_run(
+        transactions_per_block: usize,
+        zipf_exponent: Option<f64>,
+        async_commits: bool,
+    ) -> EtherlinkRun {
+        EtherlinkRun {
             transactions_per_block,
             zipf_exponent,
+            async_commits,
             storage_access_critical_ms: 12.345,
             storage_access_catch_up_ms: 1.0,
             hashing_ms: 2.0,
@@ -130,9 +151,16 @@ mod tests {
             end_of_block_ms: 5.0,
             block_ms: 18.345,
             transactions_per_second: 54_511.6,
-        };
+        }
+    }
 
-        let rendered = etherlink_table(&[run(1_000, Some(0.0)), run(10_000, Some(0.7))]);
+    /// Each run is a row naming its configuration, with the throughput in bold.
+    #[test]
+    fn etherlink_table_has_a_row_per_run() {
+        let rendered = etherlink_table(&[
+            etherlink_run(1_000, Some(0.0), false),
+            etherlink_run(10_000, Some(0.7), false),
+        ]);
 
         assert!(
             rendered.contains("| 1000 tx per block, Zipf 0 "),
@@ -144,6 +172,28 @@ mod tests {
         );
         assert!(rendered.contains("12.35"), "{rendered}");
         assert!(rendered.contains("**54512**"), "{rendered}");
+    }
+
+    /// Runs with asynchronous commits are in a table of their own, after the others.
+    #[test]
+    fn etherlink_tables_are_split_by_commits() {
+        let rendered = etherlink_tables(&[
+            etherlink_run(1_000, Some(0.0), false),
+            etherlink_run(10_000, Some(0.0), false),
+            etherlink_run(10_000, Some(0.0), true),
+        ]);
+
+        let (full, asynchronous) = rendered
+            .split_once("\n\n**Asynchronous commits**\n\n")
+            .unwrap_or_else(|| panic!("{rendered}"));
+
+        assert!(full.starts_with("**Full commits**\n\n|"), "{rendered}");
+        assert_eq!(full.matches("tx per block").count(), 2, "{rendered}");
+        assert_eq!(
+            asynchronous.matches("tx per block").count(),
+            1,
+            "{rendered}"
+        );
     }
 
     /// One run of one shape: the tags are the same on every row, so the column is left out and

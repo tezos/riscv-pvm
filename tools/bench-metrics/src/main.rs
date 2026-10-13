@@ -75,6 +75,7 @@ struct EtherlinkRun {
 
     /// `None` when the accounts were drawn uniformly, which is what an exponent of zero does too.
     zipf_exponent: Option<f64>,
+    async_commits: bool,
     storage_access_critical_ms: f64,
     storage_access_catch_up_ms: f64,
     hashing_ms: f64,
@@ -125,7 +126,7 @@ fn main() -> Result<()> {
 
             // One row per run reads better than one per metric: the runs are what is compared.
             if cli.markdown {
-                println!("{}", markdown::etherlink_table(&runs));
+                println!("{}", markdown::etherlink_tables(&runs));
                 return Ok(());
             }
 
@@ -179,6 +180,7 @@ fn etherlink_gauges(runs: &[EtherlinkRun], shape: &str) -> Vec<Gauge> {
             format!("shape:{shape}"),
             format!("transactions_per_block:{}", run.transactions_per_block),
             format!("zipf_exponent:{}", run.zipf_exponent.unwrap_or_default()),
+            format!("async_commits:{}", run.async_commits),
         ];
 
         let timings = [
