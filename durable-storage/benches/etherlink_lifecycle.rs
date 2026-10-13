@@ -19,13 +19,14 @@
 //! A number of warm-up blocks are run, then the measured ones, all on one chain. Each block is
 //! timed in parts: storage access, split into its critical part (replaying its accesses, and
 //! copying and clearing the backups) and the catch-up (waiting for the accounts keyspaces' Merkle
-//! workers to apply the block's writes, if they are hashed), and the end of the block: hashing the
-//! two accounts keyspaces (as the kernel does for its state roots), if enabled, and committing the
-//! registry, if the block is one that commits. Checkouts and garbage collections, with their
-//! compactions, are timed separately. At the end of the run, each part, the end of the block, the
-//! whole block, the checkouts and the collections are summarised over the measured blocks (commits
-//! over those that commit), followed by the throughput in transactions per second over the
-//! measured blocks' durations.
+//! workers to apply the block's writes, if they are hashed), waiting for pending asynchronous
+//! commits before a checkout, and the end of the block: hashing the two accounts keyspaces (as the
+//! kernel does for its state roots), if enabled, and committing the registry, if the block is one
+//! that commits. Checkouts and garbage collections, with their compactions, are timed separately.
+//! At the end of the run, each part, the end of the block, the whole block, the checkouts and the
+//! collections are summarised over the measured blocks (commits over those that commit), followed
+//! by the throughput in transactions per second over the measured blocks' durations, and the final
+//! flush wait under `COMMIT_TYPE=async`.
 //!
 //! After each block, a summary is printed: the block's duration, split into its parts, and, if it
 //! commits, how much the committed state on disk grew, and the sizes of the committed state and of
@@ -51,6 +52,18 @@
 //!   many blocks, instead of continuing from the in-memory state. `0` never checks out. Must be a
 //!   multiple of `COMMIT_INTERVAL_BLOCKS`, so that no uncommitted block is dropped.
 //! - `HASH_STATE_ROOTS`: whether to hash the accounts keyspaces at the end of every block.
+//! - `COMMIT_TYPE`: how blocks commit, one of:
+//!   - `full` (the default): a Merkle commit with [`Registry::commit`].
+//!   - `async`: a Merkle commit with [`Registry::commit_async`]. The timed commit is then the call
+//!     alone. Commits stay in flight, overlapping the following blocks, and are collected once
+//!     complete. They are waited for only before a checkout (the flush wait), before a collection
+//!     (untimed), and at the end of the run (the final flush wait, which the time per block and
+//!     the throughput spread over the measured blocks). The growth reported with each block that
+//!     commits is that of the committed state since the previous measurement, and the sizes are
+//!     those before its commit. They are measured only when no earlier commit is in flight, so
+//!     that measuring overlaps no flush.
+//!   - `async_then_full`: as `async`, except that the run's last commit is a Merkle commit with
+//!     [`Registry::commit`]. Its timed commit also waits for the commits still in flight.
 //! - `GC_INTERVAL_BLOCKS`: collect garbage every this many blocks. `0` never collects. Must be a
 //!   multiple of `COMMIT_INTERVAL_BLOCKS`.
 //! - `GC_KEEP_COMMITS`: how many of the most recent commits a collection retains.
@@ -88,6 +101,8 @@
 //! purge` on macOS, `echo 3 | sudo tee /proc/sys/vm/drop_caches` on Linux).
 //!
 //! [`Registry`]: octez_riscv_durable_storage::registry::Registry
+//! [`Registry::commit`]: octez_riscv_durable_storage::registry::Registry::commit
+//! [`Registry::commit_async`]: octez_riscv_durable_storage::registry::Registry::commit_async
 
 mod erc20_trace;
 mod random;
@@ -109,6 +124,7 @@ use octez_riscv_durable_storage::commit::CommitId;
 use octez_riscv_durable_storage::database::DirectoryManager;
 use octez_riscv_durable_storage::gc_space::disk_usage;
 use octez_riscv_durable_storage::key::Key;
+use octez_riscv_durable_storage::registry::PendingCommit;
 use rand::prelude::*;
 use rand::rngs::SmallRng;
 use serde::Deserialize;
@@ -170,6 +186,7 @@ const TRANSACTIONS_PER_BLOCK: usize = 1_000;
 const COMMIT_INTERVAL_BLOCKS: usize = 1;
 const CHECKOUT_INTERVAL_BLOCKS: usize = 0;
 const HASH_STATE_ROOTS: bool = true;
+const COMMIT_TYPE: CommitType = CommitType::Full;
 const GC_INTERVAL_BLOCKS: usize = 0;
 const GC_KEEP_COMMITS: usize = 1;
 const ETH_ACCOUNT_COUNT: usize = 5_000_000;
@@ -202,6 +219,52 @@ const RUN_DIR: &str = "run";
 
 const ACCOUNT_INFO_SIZE: usize = 77;
 const BALANCE_SIZE: usize = 32;
+
+/// How a block commits.
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CommitType {
+    Full,
+    Async,
+    AsyncThenFull,
+}
+
+impl CommitType {
+    fn from_env(name: &str, default: Self) -> Self {
+        match std::env::var(name).as_deref() {
+            Ok("full") => CommitType::Full,
+            Ok("async") => CommitType::Async,
+            Ok("async_then_full") => CommitType::AsyncThenFull,
+            Ok(_) => panic!("{name} must be full, async or async_then_full"),
+            Err(_) => default,
+        }
+    }
+
+    /// How commits other than the run's last are made.
+    fn base(self) -> Self {
+        match self {
+            CommitType::AsyncThenFull => CommitType::Async,
+            commit_type => commit_type,
+        }
+    }
+
+    /// Whether the run's last commit is a Merkle commit with [`Registry::commit`].
+    ///
+    /// [`Registry::commit`]: octez_riscv_durable_storage::registry::Registry::commit
+    fn ends_full(self) -> bool {
+        self == CommitType::AsyncThenFull
+    }
+}
+
+impl std::fmt::Display for CommitType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CommitType::Full => "full",
+            CommitType::Async => "async",
+            CommitType::AsyncThenFull => "async_then_full",
+        })
+    }
+}
 
 fn env_f64(name: &str) -> Option<f64> {
     let value = std::env::var(name).ok()?;
@@ -237,6 +300,7 @@ struct Config {
     commit_interval_blocks: usize,
     checkout_interval_blocks: usize,
     hash_state_roots: bool,
+    commit_type: CommitType,
     gc_interval_blocks: usize,
     gc_keep_commits: usize,
     /// `None` to draw accounts uniformly.
@@ -259,6 +323,21 @@ impl std::fmt::Display for Shape {
 }
 
 impl Config {
+    fn async_commits(&self) -> bool {
+        self.commit_type.base() == CommitType::Async
+    }
+
+    /// The number, counted from 1 over warm-up and measured blocks, of the last block that commits.
+    fn last_commit_block(&self) -> usize {
+        let blocks = self.warm_up_blocks + self.block_count;
+        blocks - blocks % self.commit_interval_blocks
+    }
+
+    /// Whether blocks can wait for pending asynchronous commits before a checkout.
+    fn has_flush_wait(&self) -> bool {
+        self.async_commits() && self.checkout_interval_blocks > 0
+    }
+
     fn print(&self) {
         let every = |interval: usize| match interval {
             0 => "never".to_owned(),
@@ -287,6 +366,7 @@ impl Config {
             every(self.checkout_interval_blocks)
         );
         eprintln!("  hash state roots         {}", self.hash_state_roots);
+        eprintln!("  commit type              {}", self.commit_type);
         eprintln!("  GC                       {gc}");
     }
 
@@ -320,6 +400,7 @@ impl Config {
                 CHECKOUT_INTERVAL_BLOCKS,
             ),
             hash_state_roots: env_bool("HASH_STATE_ROOTS", HASH_STATE_ROOTS),
+            commit_type: CommitType::from_env("COMMIT_TYPE", COMMIT_TYPE),
             gc_interval_blocks: env_usize("GC_INTERVAL_BLOCKS", GC_INTERVAL_BLOCKS),
             gc_keep_commits: env_usize("GC_KEEP_COMMITS", GC_KEEP_COMMITS),
             zipf_exponent: env_f64("ZIPF_EXPONENT"),
@@ -398,6 +479,7 @@ impl Account {
 struct Summary {
     transactions_per_block: usize,
     zipf_exponent: Option<f64>,
+    commit_type: CommitType,
     blocks: usize,
     storage_access_critical_ms: f64,
     storage_access_catch_up_ms: f64,
@@ -406,6 +488,10 @@ struct Summary {
     commit_ms: Option<f64>,
     end_of_block_ms: f64,
     block_ms: f64,
+    /// Waiting for the pending commits at the end of the run. `None` unless commits are
+    /// asynchronous.
+    final_flush_wait_ms: Option<f64>,
+    /// Over the measured blocks and the final flush wait.
     transactions_per_second: f64,
 }
 
@@ -919,8 +1005,12 @@ struct Chain<'a> {
     registry: Reg,
     /// Most recent last, trimmed to `GC_KEEP_COMMITS` whenever garbage is collected.
     recent_commits: VecDeque<CommitId>,
+    /// The Merkle commits started under `COMMIT_TYPE=async` and not yet collected, oldest first.
+    pending: VecDeque<PendingCommit>,
     /// The committed state's size on disk, as last measured.
     last_committed_size: u64,
+    /// Waiting for the pending commits at the end of the run.
+    final_flush_wait: Duration,
     block_number: usize,
     blocks_since_checkout: usize,
     rng: ThreadRng,
@@ -938,6 +1028,8 @@ struct BlockTimes {
     /// The critical part of storage access: replaying the block, copying the safe roots into their
     /// backups and clearing those.
     storage_access: Duration,
+    /// Waiting for the pending asynchronous commits before a checkout.
+    flush_wait: Duration,
     /// The catch-up part of storage access: waiting for the accounts keyspaces' Merkle trees to
     /// apply the block's writes, before hashing.
     merkle_catch_up: Duration,
@@ -960,7 +1052,7 @@ impl BlockTimes {
     }
 
     fn block(&self) -> Duration {
-        self.storage_access + self.merkle_catch_up + self.end()
+        self.storage_access + self.merkle_catch_up + self.flush_wait + self.end()
     }
 }
 
@@ -977,8 +1069,10 @@ impl Chain<'_> {
             format!("warm-up block {}", self.block_number + 1)
         };
 
+        let mut flush_wait = Duration::ZERO;
         let interval = self.config.checkout_interval_blocks;
         if interval > 0 && self.blocks_since_checkout >= interval {
+            flush_wait = self.resolve_pending();
             let start = Instant::now();
             let registry = Reg::checkout(self.repo.clone(), self.last_commit())
                 .expect("Checking out the last commit should succeed");
@@ -991,6 +1085,26 @@ impl Chain<'_> {
                 self.checkout_times.push(checkout_time);
             }
         }
+
+        let commits = (self.block_number + 1).is_multiple_of(self.config.commit_interval_blocks);
+        let kind = if self.config.commit_type.ends_full()
+            && self.block_number + 1 == self.config.last_commit_block()
+        {
+            CommitType::Full
+        } else {
+            self.config.commit_type.base()
+        };
+        // An asynchronous commit is measured before it starts and before storage access, while the
+        // Merkle workers are idle, and only when no earlier commit is in flight, so that measuring
+        // overlaps no flush.
+        let sizes_before = if commits && kind == CommitType::Async {
+            self.collect_finished();
+            self.pending
+                .is_empty()
+                .then(|| (self.committed_size(), self.disk_usage(self.repo_dir)))
+        } else {
+            None
+        };
 
         let workload = self.workload;
         let transfers: Vec<Transfer> = (0..self.config.transactions_per_block)
@@ -1014,6 +1128,8 @@ impl Chain<'_> {
                 .expect("Clearing a backup should succeed");
         }
         let storage_access = start.elapsed();
+
+        self.collect_finished();
 
         let start = Instant::now();
         if self.config.hash_state_roots {
@@ -1041,16 +1157,31 @@ impl Chain<'_> {
         }
         let hashing = start.elapsed();
 
-        let commits = (self.block_number + 1).is_multiple_of(self.config.commit_interval_blocks);
         let commit = commits.then(|| {
             let start = Instant::now();
-            let commit_id = self.registry.commit().expect("Committing should succeed");
-            let commit = start.elapsed();
-            self.recent_commits.push_back(commit_id);
-            commit
+            match kind {
+                CommitType::Async => {
+                    let pending = self
+                        .registry
+                        .commit_async()
+                        .expect("Starting a commit should succeed");
+                    self.pending.push_back(pending);
+                }
+                CommitType::Full => {
+                    let commit_id = self.registry.commit().expect("Committing should succeed");
+                    // Earlier asynchronous commits precede this one.
+                    self.resolve_pending();
+                    self.recent_commits.push_back(commit_id);
+                }
+                CommitType::AsyncThenFull => {
+                    unreachable!("A block commits with a base commit type")
+                }
+            }
+            start.elapsed()
         });
         let times = BlockTimes {
             storage_access,
+            flush_wait,
             merkle_catch_up,
             hashing,
             commit,
@@ -1059,25 +1190,48 @@ impl Chain<'_> {
         self.block_number += 1;
         self.blocks_since_checkout += 1;
 
-        // Measured only after a commit, which leaves the Merkle workers idle.
+        let flush_wait = if self.config.has_flush_wait() {
+            format!("flush wait {:.2} ms, ", millis(times.flush_wait))
+        } else {
+            String::new()
+        };
+        // A synchronous commit is measured after it completes, which leaves the Merkle workers idle.
         let commit = match times.commit {
             Some(commit) => {
-                let size = self.committed_size();
-                let total = self.disk_usage(self.repo_dir);
-                let growth = size as i64 - self.last_committed_size as i64;
-                self.last_committed_size = size;
-                format!(
-                    "commit {:.2} ms), commit {:+.2} MiB, committed {:.2} MiB, working {:.2} MiB",
-                    millis(commit),
-                    mib(growth),
-                    mib(size as i64),
-                    mib(total as i64 - size as i64),
-                )
+                let sizes = if kind == CommitType::Async {
+                    sizes_before
+                } else {
+                    Some((self.committed_size(), self.disk_usage(self.repo_dir)))
+                };
+                match sizes {
+                    Some((size, total)) => {
+                        let growth = size as i64 - self.last_committed_size as i64;
+                        self.last_committed_size = size;
+                        let growth_label = if kind == CommitType::Async {
+                            format!("{} pending, committed state", self.pending.len())
+                        } else {
+                            "commit".to_owned()
+                        };
+                        format!(
+                            "commit {:.2} ms), {growth_label} {:+.2} MiB, committed {:.2} MiB, \
+                             working {:.2} MiB",
+                            millis(commit),
+                            mib(growth),
+                            mib(size as i64),
+                            mib(total as i64 - size as i64),
+                        )
+                    }
+                    None => format!(
+                        "commit {:.2} ms), {} pending, sizes not measured",
+                        millis(commit),
+                        self.pending.len(),
+                    ),
+                }
             }
             None => "no commit)".to_owned(),
         };
         let summary = format!(
-            "{label}: {:.2} ms (storage access - critical {:.2} ms, storage access - catch-up {:.2} ms, \
+            "{label}: {:.2} ms (storage access - critical {:.2} ms, {flush_wait}storage access - catch-up {:.2} ms, \
              hashing {:.2} ms, {commit}",
             millis(times.block()),
             millis(times.storage_access),
@@ -1108,6 +1262,12 @@ impl Chain<'_> {
             "storage access - critical",
             self.times.iter().map(|times| times.storage_access),
         );
+        if self.config.has_flush_wait() {
+            print_stats(
+                "flush wait",
+                self.times.iter().map(|times| times.flush_wait),
+            );
+        }
         print_stats(
             "storage access - catch-up",
             self.times.iter().map(|times| times.merkle_catch_up),
@@ -1134,22 +1294,39 @@ impl Chain<'_> {
             self.gc_times.iter().map(|times| times.compact),
         );
 
-        let blocks: Duration = self.times.iter().map(BlockTimes::block).sum();
-        if !blocks.is_zero() {
-            let transactions = self.times.len() * self.config.transactions_per_block;
+        if self.config.async_commits() && !self.times.is_empty() {
+            let per_block = self.measured_time() / self.times.len() as u32;
             eprintln!(
-                "  {:<36} {:>13.2}",
-                "transactions per second",
-                transactions as f64 / blocks.as_secs_f64()
+                "  {:<36} {:>13.2} ms",
+                "final flush wait",
+                millis(self.final_flush_wait)
             );
+            eprintln!("  {:<36} {:>13.2} ms", "time per block", millis(per_block));
+        }
+
+        if let Some(throughput) = self.transactions_per_second() {
+            eprintln!("  {:<36} {:>13.2}", "transactions per second", throughput);
         }
     }
 
-    fn last_commit(&self) -> CommitId {
-        *self
-            .recent_commits
-            .back()
-            .expect("There is always at least one commit")
+    /// The durations of the measured blocks, and the final flush wait if commits are asynchronous:
+    /// the flushes are work the blocks started, and a chain producing blocks faster than it
+    /// flushes them never catches up.
+    fn measured_time(&self) -> Duration {
+        let blocks: Duration = self.times.iter().map(BlockTimes::block).sum();
+        if self.config.async_commits() {
+            blocks + self.final_flush_wait
+        } else {
+            blocks
+        }
+    }
+
+    /// The throughput over [`Chain::measured_time`]. `None` if no block was measured.
+    fn transactions_per_second(&self) -> Option<f64> {
+        let time = self.measured_time();
+        let transactions = self.times.len() * self.config.transactions_per_block;
+        (!self.times.is_empty() && !time.is_zero())
+            .then(|| transactions as f64 / time.as_secs_f64())
     }
 
     /// Append the means of the timed parts of the measured blocks to the file at `path`.
@@ -1157,15 +1334,14 @@ impl Chain<'_> {
         let mean = |part: fn(&BlockTimes) -> Duration| {
             mean_millis(self.times.iter().map(part)).unwrap_or_default()
         };
-        let blocks: Duration = self.times.iter().map(BlockTimes::block).sum();
-        if blocks.is_zero() {
+        let Some(transactions_per_second) = self.transactions_per_second() else {
             return;
-        }
+        };
 
-        let transactions = self.times.len() * self.config.transactions_per_block;
         let summary = Summary {
             transactions_per_block: self.config.transactions_per_block,
             zipf_exponent: self.config.zipf_exponent,
+            commit_type: self.config.commit_type,
             blocks: self.times.len(),
             storage_access_critical_ms: mean(|times| times.storage_access),
             storage_access_catch_up_ms: mean(|times| times.merkle_catch_up),
@@ -1173,7 +1349,11 @@ impl Chain<'_> {
             commit_ms: mean_millis(self.times.iter().filter_map(|times| times.commit)),
             end_of_block_ms: mean(BlockTimes::end),
             block_ms: mean(BlockTimes::block),
-            transactions_per_second: transactions as f64 / blocks.as_secs_f64(),
+            final_flush_wait_ms: self
+                .config
+                .async_commits()
+                .then(|| millis(self.final_flush_wait)),
+            transactions_per_second,
         };
 
         let mut file = std::fs::OpenOptions::new()
@@ -1183,6 +1363,32 @@ impl Chain<'_> {
             .unwrap_or_else(|e| panic!("Failed to open {}: {e}", path.display()));
         serde_json::to_writer(&mut file, &summary).expect("Writing the summary should succeed");
         writeln!(file).expect("Writing the summary should succeed");
+    }
+
+    /// Collect the pending commits that have completed, without waiting.
+    fn collect_finished(&mut self) {
+        while let Some(result) = self.pending.front().and_then(PendingCommit::try_get) {
+            self.pending.pop_front();
+            let commit_id = result.expect("Committing should succeed");
+            self.recent_commits.push_back(commit_id);
+        }
+    }
+
+    /// Wait for every pending commit, returning how long that took.
+    fn resolve_pending(&mut self) -> Duration {
+        let start = Instant::now();
+        while let Some(pending) = self.pending.pop_front() {
+            let commit_id = pending.wait().expect("Committing should succeed");
+            self.recent_commits.push_back(commit_id);
+        }
+        start.elapsed()
+    }
+
+    fn last_commit(&self) -> CommitId {
+        *self
+            .recent_commits
+            .back()
+            .expect("There is always at least one commit")
     }
 
     /// Bytes `dir` occupies on disk, counting hard-linked files once.
@@ -1216,6 +1422,8 @@ impl Chain<'_> {
     /// The store is compacted straight away, so that the freed space is measured rather than left
     /// to RocksDB's background compaction.
     fn collect_garbage(&mut self) -> (String, GcTimes) {
+        // Collection is refused while a commit is pending.
+        self.resolve_pending();
         while self.recent_commits.len() > self.config.gc_keep_commits {
             self.recent_commits.pop_front();
         }
@@ -1224,7 +1432,7 @@ impl Chain<'_> {
             .front()
             .expect("There is always at least one commit");
 
-        let size_before = self.last_committed_size;
+        let size_before = self.committed_size();
 
         let start = Instant::now();
         let round =
@@ -1449,7 +1657,9 @@ fn main() {
         repo_dir: &run_dir,
         registry,
         recent_commits: VecDeque::from([manifest.commit_id]),
+        pending: VecDeque::new(),
         last_committed_size: 0,
+        final_flush_wait: Duration::ZERO,
         block_number: 0,
         blocks_since_checkout: 0,
         rng: rand::rng(),
@@ -1474,6 +1684,7 @@ fn main() {
         }
     }
 
+    chain.final_flush_wait = chain.resolve_pending();
     chain.print_summary();
     if let Some(path) = std::env::var_os("JSON_OUT") {
         chain.write_summary(Path::new(&path));
