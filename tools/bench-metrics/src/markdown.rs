@@ -65,6 +65,8 @@ pub(crate) fn etherlink_tables(runs: &[EtherlinkRun]) -> String {
                 CommitType::AsyncThenFull => {
                     "Commits with background Merkle flush, the last one full"
                 }
+                CommitType::Partial => "Partial commits",
+                CommitType::PartialThenFull => "Partial commits, the last one full",
             };
             format!("**{heading}**\n\n{}", etherlink_table(runs))
         })
@@ -169,7 +171,11 @@ mod tests {
             commit_ms: Some(3.0),
             end_of_block_ms: 5.0,
             block_ms: 18.345,
-            final_flush_wait_ms: (commit_type != CommitType::Full).then_some(1234.567),
+            final_flush_wait_ms: matches!(
+                commit_type,
+                CommitType::Async | CommitType::AsyncThenFull
+            )
+            .then_some(1234.567),
             transactions_per_second: 54_511.6,
         }
     }
@@ -206,22 +212,26 @@ mod tests {
         assert!(rendered.contains("1234.57"), "{rendered}");
     }
 
-    /// Runs that flush in the background are in a table of their own, after the others.
+    /// Runs are in a table for each way of committing, in the order they were made.
     #[test]
     fn etherlink_tables_are_split_by_commits() {
         let rendered = etherlink_tables(&[
             etherlink_run(Some(0.0), CommitType::Full),
             etherlink_run(Some(0.7), CommitType::Full),
             etherlink_run(Some(0.0), CommitType::Async),
+            etherlink_run(Some(0.0), CommitType::Partial),
         ]);
 
-        let (full, background) = rendered
+        let (full, rest) = rendered
             .split_once("\n\n**Commits with background Merkle flush**\n\n")
+            .unwrap_or_else(|| panic!("{rendered}"));
+        let (background, partial) = rest
+            .split_once("\n\n**Partial commits**\n\n")
             .unwrap_or_else(|| panic!("{rendered}"));
 
         assert!(full.starts_with("**Full commits**\n\n|"), "{rendered}");
 
-        for (table, rows) in [(full, 2), (background, 1)] {
+        for (table, rows) in [(full, 2), (background, 1), (partial, 1)] {
             let count = table.matches("| Uniform ").count() + table.matches("| Skewed ").count();
             assert_eq!(count, rows, "{rendered}");
         }

@@ -28,9 +28,9 @@ concurrency:
 
 jobs:
   # Reports the block timings and the throughput of the Etherlink lifecycle benchmark, for blocks
-  # of 10,000 transfers between accounts drawn uniformly and skewed, with full and asynchronous
-  # commits. Timings are only comparable on one machine, so the runs happen on the reference
-  # machine.
+  # of 10,000 transfers between accounts drawn uniformly and skewed, with full, asynchronous and
+  # partial commits. Timings are only comparable on one machine, so the runs happen on the
+  # reference machine.
   etherlink-lifecycle-benchmark:
     name: Etherlink Lifecycle Benchmark
     runs-on: ubuntu-latest
