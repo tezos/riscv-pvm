@@ -8,6 +8,7 @@ use comfy_table::Table;
 use comfy_table::presets::ASCII_MARKDOWN;
 use kernel_bench_utils::datadog::Gauge;
 
+use crate::CommitType;
 use crate::EtherlinkRun;
 use crate::PREFIX;
 
@@ -56,12 +57,12 @@ pub(crate) fn table(gauges: &[Gauge]) -> String {
 /// committing, in the order of the runs.
 pub(crate) fn etherlink_tables(runs: &[EtherlinkRun]) -> String {
     let tables: Vec<String> = runs
-        .chunk_by(|a, b| a.async_commits == b.async_commits)
+        .chunk_by(|a, b| a.commit_type == b.commit_type)
         .map(|runs| {
-            let heading = if runs[0].async_commits {
-                "Asynchronous commits"
-            } else {
-                "Full commits"
+            let heading = match runs[0].commit_type {
+                CommitType::Full => "Full commits",
+                CommitType::Async => "Asynchronous commits",
+                CommitType::Partial => "Partial commits",
             };
             format!("**{heading}**\n\n{}", etherlink_table(runs))
         })
@@ -138,12 +139,12 @@ mod tests {
     fn etherlink_run(
         transactions_per_block: usize,
         zipf_exponent: Option<f64>,
-        async_commits: bool,
+        commit_type: CommitType,
     ) -> EtherlinkRun {
         EtherlinkRun {
             transactions_per_block,
             zipf_exponent,
-            async_commits,
+            commit_type,
             storage_access_critical_ms: 12.345,
             storage_access_catch_up_ms: 1.0,
             hashing_ms: 2.0,
@@ -158,8 +159,8 @@ mod tests {
     #[test]
     fn etherlink_table_has_a_row_per_run() {
         let rendered = etherlink_table(&[
-            etherlink_run(1_000, Some(0.0), false),
-            etherlink_run(10_000, Some(0.7), false),
+            etherlink_run(1_000, Some(0.0), CommitType::Full),
+            etherlink_run(10_000, Some(0.7), CommitType::Full),
         ]);
 
         assert!(
@@ -174,26 +175,28 @@ mod tests {
         assert!(rendered.contains("**54512**"), "{rendered}");
     }
 
-    /// Runs with asynchronous commits are in a table of their own, after the others.
+    /// Runs are in a table for each way of committing, in the order they were made.
     #[test]
     fn etherlink_tables_are_split_by_commits() {
         let rendered = etherlink_tables(&[
-            etherlink_run(1_000, Some(0.0), false),
-            etherlink_run(10_000, Some(0.0), false),
-            etherlink_run(10_000, Some(0.0), true),
+            etherlink_run(1_000, Some(0.0), CommitType::Full),
+            etherlink_run(10_000, Some(0.0), CommitType::Full),
+            etherlink_run(10_000, Some(0.0), CommitType::Async),
+            etherlink_run(10_000, Some(0.0), CommitType::Partial),
         ]);
 
-        let (full, asynchronous) = rendered
+        let (full, rest) = rendered
             .split_once("\n\n**Asynchronous commits**\n\n")
+            .unwrap_or_else(|| panic!("{rendered}"));
+        let (asynchronous, partial) = rest
+            .split_once("\n\n**Partial commits**\n\n")
             .unwrap_or_else(|| panic!("{rendered}"));
 
         assert!(full.starts_with("**Full commits**\n\n|"), "{rendered}");
-        assert_eq!(full.matches("tx per block").count(), 2, "{rendered}");
-        assert_eq!(
-            asynchronous.matches("tx per block").count(),
-            1,
-            "{rendered}"
-        );
+
+        for (table, rows) in [(full, 2), (asynchronous, 1), (partial, 1)] {
+            assert_eq!(table.matches("tx per block").count(), rows, "{rendered}");
+        }
     }
 
     /// One run of one shape: the tags are the same on every row, so the column is left out and

@@ -68,6 +68,15 @@ enum Command {
     },
 }
 
+/// How the blocks of a run of the Etherlink lifecycle benchmark commit.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CommitType {
+    Full,
+    Async,
+    Partial,
+}
+
 /// The summary of one run of the Etherlink lifecycle benchmark.
 #[derive(Debug, Deserialize)]
 struct EtherlinkRun {
@@ -75,7 +84,7 @@ struct EtherlinkRun {
 
     /// `None` when the accounts were drawn uniformly, which is what an exponent of zero does too.
     zipf_exponent: Option<f64>,
-    async_commits: bool,
+    commit_type: CommitType,
     storage_access_critical_ms: f64,
     storage_access_catch_up_ms: f64,
     hashing_ms: f64,
@@ -180,7 +189,7 @@ fn etherlink_gauges(runs: &[EtherlinkRun], shape: &str) -> Vec<Gauge> {
             format!("shape:{shape}"),
             format!("transactions_per_block:{}", run.transactions_per_block),
             format!("zipf_exponent:{}", run.zipf_exponent.unwrap_or_default()),
-            format!("async_commits:{}", run.async_commits),
+            format!("commit_type:{:?}", run.commit_type).to_lowercase(),
         ];
 
         let timings = [
