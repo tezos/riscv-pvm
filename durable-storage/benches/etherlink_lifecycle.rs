@@ -13,12 +13,12 @@
 //! keyspaces are prepopulated but never touched afterwards.
 //!
 //! As the kernel does with the Tezos runtime enabled, each block copies the four world-state and
-//! accounts keyspaces into `/tmp` mirrors (further databases of the registry) after its setup,
-//! runs against the mirrors, and moves them back at its end.
+//! accounts keyspaces into `/tmp` backups (further databases of the registry) after its setup, so
+//! that it could revert. It runs against the originals, and clears the backups at its end.
 //!
 //! A number of warm-up blocks are run, then the measured ones, all on one chain. Each block is
 //! timed in parts: storage access, split into its critical part (replaying its accesses, and
-//! copying and moving the mirrors) and the catch-up (waiting for the accounts keyspaces' Merkle
+//! copying and clearing the backups) and the catch-up (waiting for the accounts keyspaces' Merkle
 //! workers to apply the block's writes, if they are hashed), and the end of the block: hashing the
 //! two accounts keyspaces (as the kernel does for its state roots), if enabled, and committing the
 //! registry, if the block is one that commits. Checkouts and garbage collections, with their
@@ -136,22 +136,22 @@ const DATABASE_NAMES: [&str; DATABASE_COUNT] = [
     "/tez/tez_accounts",
     "/tez/world_state",
 ];
-/// The databases the kernel copies into `/tmp` mirrors for each block, so that it can revert it.
+/// The databases the kernel copies into `/tmp` backups for each block, so that it can revert it.
 const SAFE_ROOTS: [usize; 4] = [
     ETH_ACCOUNTS_DB,
     EVM_WORLD_STATE_DB,
     TEZ_ACCOUNTS_DB,
     TEZ_WORLD_STATE_DB,
 ];
-/// The prepopulated databases, followed by the `/tmp` mirrors of [`SAFE_ROOTS`].
+/// The prepopulated databases, followed by the `/tmp` backups of [`SAFE_ROOTS`].
 const REGISTRY_SIZE: usize = DATABASE_COUNT + SAFE_ROOTS.len();
 
-/// The index of the `/tmp` mirror of the safe root `database`.
-fn mirror(database: usize) -> usize {
+/// The index of the `/tmp` backup of the safe root `database`.
+fn backup(database: usize) -> usize {
     let position = SAFE_ROOTS
         .iter()
         .position(|&root| root == database)
-        .expect("Only safe roots have mirrors");
+        .expect("Only safe roots have backups");
     DATABASE_COUNT + position
 }
 
@@ -424,8 +424,6 @@ impl Access {
 /// A trace operation mapped onto a database of the registry.
 struct Step {
     database: usize,
-    /// Whether the access goes to the `/tmp` mirror of `database`.
-    mirrored: bool,
     key: KeyTemplate,
     access: Access,
     growth: Growth,
@@ -457,9 +455,12 @@ impl Growth {
 impl Step {
     /// Map a recorded operation from the trace's single-tree layout onto the registry.
     ///
-    /// Returns `None` for operations with no counterpart: the copy into the `/tmp` mirror (which
-    /// the block makes itself), the trace's own hash (replaced by `HASH_STATE_ROOTS`), and
-    /// the code reference count writes (which the kernel only makes on deployment).
+    /// The trace runs each block against the `/tmp` copies; those accesses are mapped onto the
+    /// originals.
+    ///
+    /// Returns `None` for operations with no counterpart: the copy into `/tmp` (which the block
+    /// makes itself), the trace's own hash (replaced by `HASH_STATE_ROOTS`), and the code
+    /// reference count writes (which the kernel only makes on deployment).
     fn from_trace(operation: SerialisedOperation) -> Option<Self> {
         let (key, access) = match Operation::from(operation) {
             Operation::Clone | Operation::Hash => return None,
@@ -470,7 +471,6 @@ impl Step {
             Operation::Write { key, size } => (key, Access::Write(size)),
         };
         let path = std::str::from_utf8(key.as_ref()).expect("Trace paths should be UTF-8");
-        let in_tmp = path.starts_with("/tmp");
         let growth = match path.strip_prefix("/tmp").unwrap_or(path) {
             "/evm/blueprints/0/0"
             | "/evm/world_state/blocks/current/transactions_receipts"
@@ -525,7 +525,6 @@ impl Step {
 
         Some(Step {
             database,
-            mirrored: in_tmp && SAFE_ROOTS.contains(&database),
             key,
             access,
             growth,
@@ -795,7 +794,7 @@ struct Chain<'a> {
 /// The timed parts of a block.
 struct BlockTimes {
     /// The critical part of storage access: replaying the block, copying the safe roots into their
-    /// mirrors and promoting them back.
+    /// backups and clearing those.
     storage_access: Duration,
     /// The catch-up part of storage access: waiting for the accounts keyspaces' Merkle trees to
     /// apply the block's writes, before hashing.
@@ -857,7 +856,7 @@ impl Chain<'_> {
         // The kernel copies the safe roots at the end of the setup, where the trace has its copy.
         for root in SAFE_ROOTS {
             self.registry
-                .copy_database(root, mirror(root))
+                .copy_database(root, backup(root))
                 .expect("Copying a safe root should succeed");
         }
         for _ in 0..self.config.transactions_per_block {
@@ -873,8 +872,8 @@ impl Chain<'_> {
         self.replay(&workload.block_creation, None);
         for root in SAFE_ROOTS {
             self.registry
-                .move_database(mirror(root), root)
-                .expect("Promoting a safe root should succeed");
+                .clear_database(backup(root))
+                .expect("Clearing a backup should succeed");
         }
         let storage_access = start.elapsed();
 
@@ -1099,14 +1098,9 @@ impl Chain<'_> {
                 }
             };
 
-            let index = if step.mirrored {
-                mirror(step.database)
-            } else {
-                step.database
-            };
             let database = self
                 .registry
-                .database_mut(index)
+                .database_mut(step.database)
                 .expect("The database index should be valid");
             apply_operation(
                 database,
@@ -1265,7 +1259,7 @@ fn main() {
     for size in DATABASE_COUNT + 1..=REGISTRY_SIZE {
         registry
             .resize_tick(size)
-            .expect("Adding the mirrors should succeed");
+            .expect("Adding the backups should succeed");
     }
     check_accounts(&registry, &config, &bench_dir.path);
 
