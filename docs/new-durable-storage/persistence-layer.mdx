@@ -89,6 +89,10 @@ All three operations below create a new database from an existing one with a Roc
 - **Cloning** a database, as `copy_database` and `try_clone` do, checkpoints its working database into a new one.
 - **Upgrading** a read-only database with `to_writeable` checkpoints the commit it reads.
 
+The checkpoint is taken straight away, but the working database is only opened when it is first read or written.
+The same holds for a new, empty database, which is only created on disk at that point.
+A database that is never accessed, such as a copy you keep only to revert to, is therefore never opened.
+
 A **read-only checkout** (`ReadOnlyPersistenceLayer`) instead opens the commit directory in place, without copying anything.
 It holds no Merkle tree, only the commit's root hash, so a read-only registry needs no Merkle Worker and no runtime thread.
 
