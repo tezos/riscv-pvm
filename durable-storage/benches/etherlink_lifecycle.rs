@@ -1031,6 +1031,8 @@ struct Chain<'a> {
     accounts: Accounts,
     /// The timed parts of the measured blocks.
     times: Vec<BlockTimes>,
+    /// The Merkle store's block cache data hits and misses when last printed.
+    last_cache: (u64, u64),
     /// The checkouts before the measured blocks.
     checkout_times: Vec<Duration>,
     /// The collections after the measured blocks.
@@ -1262,6 +1264,9 @@ impl Chain<'_> {
         if measured {
             self.times.push(times);
         }
+        if env_bool("MERKLE_STATS", false) {
+            self.print_merkle_stats();
+        }
 
         let interval = self.config.gc_interval_blocks;
         if interval > 0 && self.block_number.is_multiple_of(interval) {
@@ -1269,6 +1274,99 @@ impl Chain<'_> {
             eprintln!("GC after {label}: {description}");
             if measured {
                 self.gc_times.push(gc_times);
+            }
+        }
+    }
+
+    /// Print what the Merkle workers did since the last call.
+    fn print_merkle_stats(&mut self) {
+        for index in 0..REGISTRY_SIZE {
+            let stats = self
+                .registry
+                .database(index)
+                .expect("The database index should be valid")
+                .take_merkle_stats();
+            if stats.commands == 0 {
+                continue;
+            }
+            let name = DATABASE_NAMES
+                .get(index)
+                .map_or_else(|| format!("backup {index}"), |name| (*name).to_owned());
+            eprintln!(
+                "    {name:<22} commands {:>7}, node loads {:>7} in {:>8.2} ms, apply {:>8.2} ms, \
+                 queue depth mean {:>8.0} max {:>7}",
+                stats.commands,
+                stats.node_loads,
+                stats.node_load_nanos as f64 / 1e6,
+                stats.apply_nanos as f64 / 1e6,
+                stats.depth_sum as f64 / stats.commands as f64,
+                stats.depth_max,
+            );
+        }
+
+        let histogram = octez_riscv_durable_storage::merkle_stats::take_histogram();
+        let total: u64 = histogram.iter().map(|(_, count)| count).sum();
+        if total > 0 {
+            let quantile = |q: f64| {
+                let mut seen = 0;
+                for (bound, count) in &histogram {
+                    seen += count;
+                    if seen as f64 >= q * total as f64 {
+                        return *bound as f64 / 1e3;
+                    }
+                }
+                0.0
+            };
+            let buckets: Vec<String> = histogram
+                .iter()
+                .map(|(bound, count)| format!("{:.0}us:{count}", *bound as f64 / 1e3))
+                .collect();
+            eprintln!(
+                "    node loads {total}: p50 >= {:.1} us, p90 >= {:.1} us, p99 >= {:.1} us [{}]",
+                quantile(0.5),
+                quantile(0.9),
+                quantile(0.99),
+                buckets.join(" "),
+            );
+        }
+
+        if let Some(statistics) = self.repo.merkle_store().statistics() {
+            let ticker = |name: &str| {
+                statistics
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix(name)?
+                            .strip_prefix(" COUNT : ")?
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0u64)
+            };
+            let hit = ticker("rocksdb.block.cache.data.hit");
+            let miss = ticker("rocksdb.block.cache.data.miss");
+            let (last_hit, last_miss) = self.last_cache;
+            self.last_cache = (hit, miss);
+            eprintln!(
+                "    node block cache: hits {}, misses {}",
+                hit - last_hit,
+                miss - last_miss
+            );
+        }
+    }
+
+    /// Print the read histograms of the Merkle store, if it collects statistics.
+    fn print_rocksdb_histograms(&self) {
+        let Some(statistics) = self.repo.merkle_store().statistics() else {
+            return;
+        };
+        for name in [
+            "rocksdb.db.get.micros",
+            "rocksdb.read.block.get.micros",
+            "rocksdb.sst.read.micros",
+            "rocksdb.bytes.per.read",
+        ] {
+            if let Some(line) = statistics.lines().find(|line| line.starts_with(name)) {
+                eprintln!("  {line}");
             }
         }
     }
@@ -1679,6 +1777,7 @@ fn main() {
         rng: rand::rng(),
         accounts: Accounts::new(&config),
         times: Vec::new(),
+        last_cache: (0, 0),
         checkout_times: Vec::new(),
         gc_times: Vec::new(),
     };
@@ -1703,4 +1802,5 @@ fn main() {
     if let Some(path) = std::env::var_os("JSON_OUT") {
         chain.write_summary(Path::new(&path));
     }
+    chain.print_rocksdb_histograms();
 }
