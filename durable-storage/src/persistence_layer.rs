@@ -263,17 +263,29 @@ const BLOOM_FILTER_BITS_PER_KEY: f64 = 10.0;
 /// hash, values by their key - which is exactly the shape bloom filters serve. Without them a
 /// lookup consults the index of every file whose key range covers the key, which for hash-spread
 /// keys is most of them.
-fn add_bloom_filters(options: &mut rocksdb::Options) {
+///
+/// Blocks are cached in `block_cache` if given, and otherwise in a cache RocksDB creates for these
+/// options alone.
+fn add_bloom_filters(options: &mut rocksdb::Options, block_cache: Option<&rocksdb::Cache>) {
     let mut table_options = rocksdb::BlockBasedOptions::default();
     table_options.set_bloom_filter(BLOOM_FILTER_BITS_PER_KEY, false);
+
+    if let Some(block_cache) = block_cache {
+        table_options.set_block_cache(block_cache);
+    }
 
     options.set_block_based_table_factory(&table_options);
 }
 
 fn rocksdb_default_options() -> rocksdb::Options {
+    rocksdb_options(None)
+}
+
+/// The options shared by everything here, with blocks cached as [`add_bloom_filters`] describes.
+fn rocksdb_options(block_cache: Option<&rocksdb::Cache>) -> rocksdb::Options {
     let mut options = rocksdb::Options::default();
     set_memtable_to_hash_link_list(&mut options);
-    add_bloom_filters(&mut options);
+    add_bloom_filters(&mut options, block_cache);
     options.set_level_zero_file_num_compaction_trigger(LEVEL_ZERO_COMPACTION_TRIGGER);
     options.set_level_zero_slowdown_writes_trigger(LEVEL_ZERO_SLOWDOWN_WRITES_TRIGGER);
     options.set_level_zero_stop_writes_trigger(LEVEL_ZERO_STOP_WRITES_TRIGGER);
@@ -313,8 +325,10 @@ fn rocksdb_blob_cf_creation_options() -> rocksdb::Options {
 /// No merge operator: nodes are written whole and never appended to, unlike values, which take
 /// offset writes. Otherwise the same as everything else here - the store is looked up by content
 /// hash, so it wants the same filters and the same compaction cadence.
-pub(crate) fn rocksdb_node_store_options() -> rocksdb::Options {
-    let mut options = rocksdb_default_options();
+///
+/// Blocks are cached in `block_cache` if given, and otherwise in RocksDB's default cache.
+pub(crate) fn rocksdb_node_store_options(block_cache: Option<&rocksdb::Cache>) -> rocksdb::Options {
+    let mut options = rocksdb_options(block_cache);
     options.create_if_missing(true);
     options
 }

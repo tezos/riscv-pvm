@@ -24,6 +24,25 @@ use crate::journal::Seq;
 use crate::merkle_store::MerkleStore;
 use crate::storage::StoreId;
 
+/// The default of [`RepositoryConfig::node_cache_capacity`], which is the size of the block cache
+/// RocksDB creates when given none.
+const DEFAULT_NODE_CACHE_CAPACITY: usize = 32 << 20;
+
+/// How a repository is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepositoryConfig {
+    /// Capacity in bytes of the block cache for Merkle node bodies.
+    pub node_cache_capacity: usize,
+}
+
+impl Default for RepositoryConfig {
+    fn default() -> Self {
+        Self {
+            node_cache_capacity: DEFAULT_NODE_CACHE_CAPACITY,
+        }
+    }
+}
+
 /// The [`DirectoryManager`] represents the root directory where commitments & internal data should
 /// be stored.
 ///
@@ -68,6 +87,24 @@ impl DirectoryManager {
     ///   empty.
     /// - If the folder exists, it will assume a valid repository for the paths managed.
     pub fn new(path: &Path) -> Result<Self, OperationalError> {
+        Self::with_config(path, RepositoryConfig::default())
+    }
+
+    /// Like [`DirectoryManager::new`], with the Merkle node store opened as `config` describes.
+    ///
+    /// The store is shared by every handle onto the repository in this process, so if one is
+    /// already open, the configuration it was opened with stands.
+    pub fn with_config(
+        path: &Path,
+        #[cfg_attr(
+            not(rocksdb),
+            expect(
+                unused_variables,
+                reason = "Only the RocksDB Merkle store is configured"
+            )
+        )]
+        config: RepositoryConfig,
+    ) -> Result<Self, OperationalError> {
         let ensure_dir_exists = |dir: &PathBuf| -> Result<(), OperationalError> {
             if !dir.exists() {
                 std::fs::create_dir_all(dir).map_err(|error| {
@@ -105,7 +142,7 @@ impl DirectoryManager {
             registry_commits_dir,
             registries_dir,
             #[cfg(rocksdb)]
-            merkle: crate::merkle_store::open_shared(&merkle_dir)?,
+            merkle: crate::merkle_store::open_shared(&merkle_dir, config)?,
             merkle_dir,
             pending_commits: Default::default(),
         })

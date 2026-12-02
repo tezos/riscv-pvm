@@ -38,6 +38,7 @@ use crate::journal::Seq;
 use crate::persistence_layer::found_or_missing;
 use crate::persistence_layer::rocksdb_meta_options;
 use crate::persistence_layer::rocksdb_node_store_options;
+use crate::repo::RepositoryConfig;
 use crate::storage::StoreId;
 
 /// The name the node bodies are reported under when a lookup or a write fails.
@@ -162,6 +163,21 @@ fn edge_key(child: &[u8], parent: &[u8]) -> [u8; 2 * Hash::DIGEST_SIZE] {
     key
 }
 
+/// The block cache of the node bodies, with the capacity it was created at.
+struct NodeCache {
+    cache: rocksdb::Cache,
+    capacity: usize,
+}
+
+impl std::fmt::Debug for NodeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeCache")
+            .field("capacity", &self.capacity)
+            .field("usage", &self.cache.get_usage())
+            .finish()
+    }
+}
+
 /// The Merkle node bodies of one repository, and the edges between them.
 ///
 /// Cheap to clone through the [`Arc`] handed out by [`open_shared`]; the instance itself is opened
@@ -218,6 +234,12 @@ pub struct MerkleStore {
     /// Held here as well as in [`META_CF`], so that reporting an absent node does not read the
     /// store again; the record on disk is what outlives the process that collected.
     collected: std::sync::atomic::AtomicBool,
+
+    /// The block cache of the node bodies. A store opened for reading uses RocksDB's default.
+    ///
+    /// The edges and the write log are kept out of it, so that the scans of a collection do not
+    /// evict nodes.
+    node_cache: Option<NodeCache>,
 }
 
 /// Holds a store for as long as a reclaim is running, and lowers its flag when that ends.
@@ -442,6 +464,31 @@ impl MerkleStore {
             })?;
 
         Ok(parents.len())
+    }
+
+    /// Bytes held by the node cache.
+    #[cfg(test)]
+    fn node_cache_usage(&self) -> Option<usize> {
+        self.node_cache
+            .as_ref()
+            .map(|node_cache| node_cache.cache.get_usage())
+    }
+
+    /// Warn if `config` differs from the configuration this store was opened with.
+    fn warn_if_configured_differently(&self, config: RepositoryConfig) {
+        let Some(node_cache) = &self.node_cache else {
+            return;
+        };
+
+        if node_cache.capacity != config.node_cache_capacity {
+            log::warn!(
+                "the Merkle store at {} is already open with a node cache of {} bytes; ignoring \
+                 the request for {} bytes",
+                self.path.display(),
+                node_cache.capacity,
+                config.node_cache_capacity
+            );
+        }
     }
 
     /// Whether this handle may write to the store.
@@ -943,7 +990,13 @@ fn open_stores() -> &'static OpenStores {
 ///
 /// Two callers naming the same path receive the same instance, which is what makes the store shared
 /// by a repository rather than by a handle onto one. The path is created if it does not exist.
-pub fn open_shared(path: &Path) -> Result<Arc<MerkleStore>, OperationalError> {
+///
+/// `config` only applies when this call opens the store. One that is already open keeps the
+/// configuration of its first opener, and a differing `config` is reported in the log.
+pub fn open_shared(
+    path: &Path,
+    config: RepositoryConfig,
+) -> Result<Arc<MerkleStore>, OperationalError> {
     // The directory has to exist before it can be canonicalised, and RocksDB would create it
     // anyway; doing it here keeps the key stable no matter which caller arrives first.
     if !path.exists() {
@@ -960,12 +1013,16 @@ pub fn open_shared(path: &Path) -> Result<Arc<MerkleStore>, OperationalError> {
         .map_err(|error| OperationalError::FileReadFailed { error })?;
 
     if let Some(store) = lookup(&key)? {
+        store.warn_if_configured_differently(config);
         return Ok(store);
     }
 
+    // The kind of cache RocksDB creates by default, so that only its capacity is chosen here.
+    let node_cache = rocksdb::Cache::new_hyper_clock_cache(config.node_cache_capacity, 0);
+
     // Opened without the registry held: RocksDB takes a lock on the directory, and a store closing
     // right now needs the registry to finish getting out of the way.
-    let mut options = rocksdb_node_store_options();
+    let mut options = rocksdb_node_store_options(None);
     // The families beside the nodes are created with the store rather than after it, and a store
     // opened before one of them existed has to gain it.
     options.create_missing_column_families(true);
@@ -976,9 +1033,12 @@ pub fn open_shared(path: &Path) -> Result<Arc<MerkleStore>, OperationalError> {
         [
             // Node bodies. Named rather than implied, because listing any family means listing all
             // of them.
-            rocksdb::ColumnFamilyDescriptor::new("default", rocksdb_node_store_options()),
-            rocksdb::ColumnFamilyDescriptor::new(REFS_CF, rocksdb_node_store_options()),
-            rocksdb::ColumnFamilyDescriptor::new(WRITTEN_CF, rocksdb_node_store_options()),
+            rocksdb::ColumnFamilyDescriptor::new(
+                "default",
+                rocksdb_node_store_options(Some(&node_cache)),
+            ),
+            rocksdb::ColumnFamilyDescriptor::new(REFS_CF, rocksdb_node_store_options(None)),
+            rocksdb::ColumnFamilyDescriptor::new(WRITTEN_CF, rocksdb_node_store_options(None)),
             // Untuned, unlike the others: what the store records about itself is a handful of
             // keys, and the node store's memtable is sized for a repository's worth of hashes.
             rocksdb::ColumnFamilyDescriptor::new(META_CF, rocksdb_meta_options()),
@@ -996,6 +1056,10 @@ pub fn open_shared(path: &Path) -> Result<Arc<MerkleStore>, OperationalError> {
         path: key.clone(),
         read_only: false,
         store_id: std::sync::atomic::AtomicU64::new(StoreId::next().raw()),
+        node_cache: Some(NodeCache {
+            cache: node_cache,
+            capacity: config.node_cache_capacity,
+        }),
     });
 
     let mut open = open_stores()
@@ -1005,6 +1069,7 @@ pub fn open_shared(path: &Path) -> Result<Arc<MerkleStore>, OperationalError> {
     // Another caller may have opened one for this path while this one was opening. Either instance
     // is usable, but only one may be advertised, and it must be the one they both go on to share.
     if let Some(winner) = open.get(&key).and_then(Weak::upgrade) {
+        winner.warn_if_configured_differently(config);
         return Ok(winner);
     }
 
@@ -1034,15 +1099,15 @@ pub fn open_read_only(path: &Path) -> Result<Arc<MerkleStore>, OperationalError>
     // that is present and it is simply not opened - which turns every later use of it into the
     // panic in `refs_cf` rather than an error. Reading the set covers both a store written before
     // a family existed and one written after a later family was added.
-    let names = rocksdb::DB::list_cf(&rocksdb_node_store_options(), path)
+    let names = rocksdb::DB::list_cf(&rocksdb_node_store_options(None), path)
         .map_err(|error| OperationalError::OpenRocksDbFailed { error })?;
 
     let db = rocksdb::DB::open_cf_descriptors_read_only(
-        &rocksdb_node_store_options(),
+        &rocksdb_node_store_options(None),
         path,
-        names
-            .iter()
-            .map(|name| rocksdb::ColumnFamilyDescriptor::new(name, rocksdb_node_store_options())),
+        names.iter().map(|name| {
+            rocksdb::ColumnFamilyDescriptor::new(name, rocksdb_node_store_options(None))
+        }),
         false,
     )
     .map_err(|error| OperationalError::OpenRocksDbFailed { error })?;
@@ -1058,6 +1123,7 @@ pub fn open_read_only(path: &Path) -> Result<Arc<MerkleStore>, OperationalError>
         // Never registered, so nothing looks this up and Drop finds no entry of its own to remove.
         path: path.to_path_buf(),
         store_id: std::sync::atomic::AtomicU64::new(StoreId::next().raw()),
+        node_cache: None,
     }))
 }
 
@@ -1081,7 +1147,8 @@ mod tests {
     #[test]
     fn stores_and_reads_a_node() {
         let tmp = TestableTmpdir::new();
-        let store = open_shared(&tmp.path().join("merkle")).expect("opening should succeed");
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
 
         store.set(b"key", b"body").expect("setting should succeed");
 
@@ -1098,7 +1165,8 @@ mod tests {
     #[test]
     fn reading_an_absent_node_reports_it_missing() {
         let tmp = TestableTmpdir::new();
-        let store = open_shared(&tmp.path().join("merkle")).expect("opening should succeed");
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
 
         assert!(matches!(
             store.get(b"absent"),
@@ -1113,7 +1181,8 @@ mod tests {
         let tmp = TestableTmpdir::new();
         let path = tmp.path().join("merkle");
 
-        let writer = open_shared(&path).expect("the writer should open");
+        let writer =
+            open_shared(&path, RepositoryConfig::default()).expect("the writer should open");
         writer.set(b"key", b"body").expect("setting should succeed");
         writer.sync().expect("syncing should succeed");
 
@@ -1147,8 +1216,10 @@ mod tests {
         let tmp = TestableTmpdir::new();
         let path = tmp.path().join("merkle");
 
-        let first = open_shared(&path).expect("the first open should succeed");
-        let second = open_shared(&path).expect("the second open should succeed");
+        let first =
+            open_shared(&path, RepositoryConfig::default()).expect("the first open should succeed");
+        let second = open_shared(&path, RepositoryConfig::default())
+            .expect("the second open should succeed");
 
         assert!(Arc::ptr_eq(&first, &second), "both should be one instance");
         assert_eq!(
@@ -1174,11 +1245,77 @@ mod tests {
         let tmp = TestableTmpdir::new();
         let path = tmp.path().join("merkle");
 
-        let first = open_shared(&path).expect("the first open should succeed");
-        let second =
-            open_shared(&tmp.path().join(".").join("merkle")).expect("the open should succeed");
+        let first =
+            open_shared(&path, RepositoryConfig::default()).expect("the first open should succeed");
+        let second = open_shared(
+            &tmp.path().join(".").join("merkle"),
+            RepositoryConfig::default(),
+        )
+        .expect("the open should succeed");
 
         assert!(Arc::ptr_eq(&first, &second), "both should be one instance");
+    }
+
+    // Reading nodes fills the configured cache, and never beyond its capacity.
+    #[test]
+    fn reading_nodes_keeps_the_node_cache_within_its_capacity() {
+        const CAPACITY: usize = 256 << 10;
+        const NODES: u32 = 4096;
+
+        let tmp = TestableTmpdir::new();
+        let config = RepositoryConfig {
+            node_cache_capacity: CAPACITY,
+        };
+        let store =
+            open_shared(&tmp.path().join("merkle"), config).expect("opening should succeed");
+
+        // Several times the capacity.
+        for index in 0..NODES {
+            store
+                .set(&index.to_be_bytes(), &[index as u8; 512])
+                .expect("setting should succeed");
+        }
+
+        // Only blocks read from files are cached.
+        store.db.flush().expect("flushing should succeed");
+
+        for index in 0..NODES {
+            store
+                .get(&index.to_be_bytes())
+                .expect("the node should be there");
+        }
+
+        let usage = store
+            .node_cache_usage()
+            .expect("a writeable store should have a node cache");
+        assert!(usage > 0, "reading nodes should fill the cache");
+        assert!(
+            usage <= CAPACITY,
+            "the cache holds {usage} bytes, above its capacity of {CAPACITY}"
+        );
+    }
+
+    // A store that is already open keeps the configuration of its first opener.
+    #[test]
+    fn opening_again_with_another_capacity_shares_the_instance() {
+        let tmp = TestableTmpdir::new();
+        let path = tmp.path().join("merkle");
+        let config = |node_cache_capacity| RepositoryConfig {
+            node_cache_capacity,
+        };
+
+        let first = open_shared(&path, config(1 << 20)).expect("the first open should succeed");
+        let second = open_shared(&path, config(2 << 20)).expect("the second open should succeed");
+
+        assert!(Arc::ptr_eq(&first, &second), "both should be one instance");
+        assert_eq!(
+            second
+                .node_cache
+                .as_ref()
+                .map(|node_cache| node_cache.capacity),
+            Some(1 << 20),
+            "the first opener's capacity should stand"
+        );
     }
 
     fn digest(byte: u8) -> [u8; Hash::DIGEST_SIZE] {
@@ -1189,7 +1326,8 @@ mod tests {
     #[test]
     fn finds_the_parents_of_a_child() {
         let tmp = TestableTmpdir::new();
-        let store = open_shared(&tmp.path().join("merkle")).expect("opening should succeed");
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
 
         store
             .set_edge(&digest(1), &digest(10))
@@ -1216,7 +1354,8 @@ mod tests {
     #[test]
     fn an_unreferenced_child_has_no_parents() {
         let tmp = TestableTmpdir::new();
-        let store = open_shared(&tmp.path().join("merkle")).expect("opening should succeed");
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
 
         store
             .set_edge(&digest(1), &digest(10))
@@ -1235,7 +1374,8 @@ mod tests {
     #[test]
     fn setting_an_edge_twice_is_one_edge() {
         let tmp = TestableTmpdir::new();
-        let store = open_shared(&tmp.path().join("merkle")).expect("opening should succeed");
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
 
         store
             .set_edge(&digest(1), &digest(10))
@@ -1257,7 +1397,8 @@ mod tests {
     #[test]
     fn deleting_a_node_removes_its_body_and_both_ends_of_its_edges() {
         let tmp = TestableTmpdir::new();
-        let store = open_shared(&tmp.path().join("merkle")).expect("opening should succeed");
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
 
         let children = [Hash::from(digest(2)), Hash::from(digest(3))];
         store
@@ -1295,7 +1436,8 @@ mod tests {
     #[test]
     fn deleting_an_edge_twice_succeeds() {
         let tmp = TestableTmpdir::new();
-        let store = open_shared(&tmp.path().join("merkle")).expect("opening should succeed");
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
 
         store
             .set_edge(&digest(1), &digest(10))
@@ -1321,7 +1463,8 @@ mod tests {
     #[test]
     fn an_edge_starts_unstamped_and_can_be_stamped() {
         let tmp = TestableTmpdir::new();
-        let store = open_shared(&tmp.path().join("merkle")).expect("opening should succeed");
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
 
         store
             .set_edge(&digest(1), &digest(10))
@@ -1375,14 +1518,16 @@ mod tests {
         let tmp = TestableTmpdir::new();
         let path = tmp.path().join("merkle");
 
-        let store = open_shared(&path).expect("opening should succeed");
+        let store =
+            open_shared(&path, RepositoryConfig::default()).expect("opening should succeed");
         assert!(!store.has_collected(), "a new store has collected nothing");
 
         store.note_collected().expect("noting should succeed");
         store.sync().expect("syncing should succeed");
         drop(store);
 
-        let reopened = open_shared(&path).expect("reopening should succeed");
+        let reopened =
+            open_shared(&path, RepositoryConfig::default()).expect("reopening should succeed");
         assert!(
             reopened.has_collected(),
             "the record should have survived the close"
@@ -1395,7 +1540,8 @@ mod tests {
     fn compacting_after_collecting_releases_the_write_ahead_logs() {
         let tmp = TestableTmpdir::new();
         let path = tmp.path().join("merkle");
-        let store = open_shared(&path).expect("opening should succeed");
+        let store =
+            open_shared(&path, RepositoryConfig::default()).expect("opening should succeed");
 
         for round in 0..8u8 {
             store
@@ -1426,7 +1572,8 @@ mod tests {
         let tmp = TestableTmpdir::new();
         let path = tmp.path().join("merkle");
 
-        let store = open_shared(&path).expect("opening should succeed");
+        let store =
+            open_shared(&path, RepositoryConfig::default()).expect("opening should succeed");
         store.note_collected().expect("noting should succeed");
         store.sync().expect("syncing should succeed");
 
@@ -1442,12 +1589,14 @@ mod tests {
         let tmp = TestableTmpdir::new();
         let path = tmp.path().join("merkle");
 
-        let store = open_shared(&path).expect("opening should succeed");
+        let store =
+            open_shared(&path, RepositoryConfig::default()).expect("opening should succeed");
         store.set(b"key", b"body").expect("setting should succeed");
         store.sync().expect("syncing should succeed");
         drop(store);
 
-        let reopened = open_shared(&path).expect("reopening should succeed");
+        let reopened =
+            open_shared(&path, RepositoryConfig::default()).expect("reopening should succeed");
         assert_eq!(
             reopened
                 .get(b"key")
@@ -1462,7 +1611,8 @@ mod tests {
     #[test]
     fn a_finished_reclaim_has_let_go_of_the_store() {
         let tmp = TestableTmpdir::new();
-        let store = open_shared(&tmp.path().join("merkle")).expect("opening should succeed");
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
         store.set(b"key", b"body").expect("setting should succeed");
 
         assert!(store.start_compaction(), "a reclaim should have started");
@@ -1482,7 +1632,8 @@ mod tests {
     #[test]
     fn waiting_for_a_reclaim_outlasts_it() {
         let tmp = TestableTmpdir::new();
-        let store = open_shared(&tmp.path().join("merkle")).expect("opening should succeed");
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
         store.set(b"key", b"body").expect("setting should succeed");
 
         // Nothing running yet, so this returns at once.
