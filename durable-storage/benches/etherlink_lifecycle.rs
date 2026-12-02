@@ -54,6 +54,9 @@
 //! - `GC_INTERVAL_BLOCKS`: collect garbage every this many blocks. `0` never collects. Must be a
 //!   multiple of `COMMIT_INTERVAL_BLOCKS`.
 //! - `GC_KEEP_COMMITS`: how many of the most recent commits a collection retains.
+//! - `ZIPF_EXPONENT`: draw the senders and recipients of transfers from a Zipf distribution of
+//!   this exponent over the accounts, rather than uniformly. Popular accounts are spread across the
+//!   key space, as each account's keys are derived from its rank.
 //! - `ETH_ACCOUNT_COUNT`, `EVM_WORLD_STATE_KEYS_COUNT`, `TEZ_ACCOUNTS_KEYS_COUNT`,
 //!   `TEZ_WORLD_STATE_KEYS_COUNT`: prepopulation sizes.
 //! - `ETHERLINK_BENCH_DIR`: where the repositories live. Nothing else in it is touched. The run's
@@ -195,6 +198,15 @@ const RUN_DIR: &str = "run";
 const ACCOUNT_INFO_SIZE: usize = 77;
 const BALANCE_SIZE: usize = 32;
 
+fn env_f64(name: &str) -> Option<f64> {
+    let value = std::env::var(name).ok()?;
+    Some(
+        value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name} must be a number")),
+    )
+}
+
 fn env_bool(name: &str, default: bool) -> bool {
     match std::env::var(name).as_deref() {
         Ok("1" | "true") => true,
@@ -222,6 +234,8 @@ struct Config {
     hash_state_roots: bool,
     gc_interval_blocks: usize,
     gc_keep_commits: usize,
+    /// `None` to draw accounts uniformly.
+    zipf_exponent: Option<f64>,
     shape: Shape,
 }
 
@@ -271,6 +285,25 @@ impl Config {
         eprintln!("  GC                       {gc}");
     }
 
+    /// Describe how accounts are drawn.
+    fn print_accounts(&self, accounts: &Accounts) {
+        let description = match (self.zipf_exponent, accounts) {
+            (Some(exponent), Accounts::Zipf { cdf }) => {
+                let share = |count: usize| 100.0 * cdf[count.max(1) - 1] / cdf[cdf.len() - 1];
+                let count = cdf.len();
+                format!(
+                    "Zipf, exponent {exponent} (draws of the top 0.01%, 1% and 10% of accounts: \
+                     {:.1}%, {:.1}%, {:.1}%)",
+                    share(count / 10_000),
+                    share(count / 100),
+                    share(count / 10),
+                )
+            }
+            _ => "uniform".to_owned(),
+        };
+        eprintln!("  accounts                 {description}");
+    }
+
     fn from_env() -> Self {
         let config = Self {
             block_count: env_usize("BLOCK_COUNT", BLOCK_COUNT),
@@ -284,6 +317,7 @@ impl Config {
             hash_state_roots: env_bool("HASH_STATE_ROOTS", HASH_STATE_ROOTS),
             gc_interval_blocks: env_usize("GC_INTERVAL_BLOCKS", GC_INTERVAL_BLOCKS),
             gc_keep_commits: env_usize("GC_KEEP_COMMITS", GC_KEEP_COMMITS),
+            zipf_exponent: env_f64("ZIPF_EXPONENT"),
             shape: Shape {
                 eth_account_count: env_usize("ETH_ACCOUNT_COUNT", ETH_ACCOUNT_COUNT),
                 evm_world_state_keys_count: env_usize(
@@ -762,6 +796,64 @@ fn link_tree(from: &Path, to: &Path) {
     }
 }
 
+/// How the accounts of transfers are drawn, by index.
+enum Accounts {
+    Uniform {
+        count: usize,
+    },
+    /// The cumulative weights of the accounts, `1 / rank^exponent` for the account of index
+    /// `rank - 1`.
+    Zipf {
+        cdf: Vec<f64>,
+    },
+}
+
+impl Accounts {
+    fn new(config: &Config) -> Self {
+        let count = config.shape.eth_account_count;
+        match config.zipf_exponent {
+            None => Accounts::Uniform { count },
+            Some(exponent) => {
+                assert!(exponent >= 0.0, "ZIPF_EXPONENT must not be negative");
+                let mut total = 0.0;
+                let cdf = (1..=count)
+                    .map(|rank| {
+                        total += (rank as f64).powf(-exponent);
+                        total
+                    })
+                    .collect();
+                Accounts::Zipf { cdf }
+            }
+        }
+    }
+
+    fn draw(&self, rng: &mut impl Rng) -> usize {
+        match self {
+            Accounts::Uniform { count } => rng.random_range(0..*count),
+            Accounts::Zipf { cdf } => {
+                let point = rng.random::<f64>() * cdf[cdf.len() - 1];
+                cdf.partition_point(|&weight| weight <= point)
+                    .min(cdf.len() - 1)
+            }
+        }
+    }
+
+    /// Draw a sender and a distinct recipient.
+    fn draw_transfer(&self, rng: &mut impl Rng) -> Transfer {
+        let sender = self.draw(rng);
+        let recipient = loop {
+            let recipient = self.draw(rng);
+            if recipient != sender {
+                break recipient;
+            }
+        };
+        Transfer {
+            sender: Account::new(sender),
+            recipient: Account::new(recipient),
+        }
+    }
+}
+
 /// The keys of the transfer being replayed.
 struct Transfer {
     sender: Account,
@@ -783,6 +875,7 @@ struct Chain<'a> {
     block_number: usize,
     blocks_since_checkout: usize,
     rng: ThreadRng,
+    accounts: Accounts,
     /// The timed parts of the measured blocks.
     times: Vec<BlockTimes>,
     /// The checkouts before the measured blocks.
@@ -851,6 +944,9 @@ impl Chain<'_> {
         }
 
         let workload = self.workload;
+        let transfers: Vec<Transfer> = (0..self.config.transactions_per_block)
+            .map(|_| self.accounts.draw_transfer(&mut self.rng))
+            .collect();
         let start = Instant::now();
         self.replay(&workload.setup, None);
         // The kernel copies the safe roots at the end of the setup, where the trace has its copy.
@@ -859,15 +955,8 @@ impl Chain<'_> {
                 .copy_database(root, backup(root))
                 .expect("Copying a safe root should succeed");
         }
-        for _ in 0..self.config.transactions_per_block {
-            let account_count = self.config.shape.eth_account_count;
-            let sender = self.rng.random_range(0..account_count);
-            let recipient = (sender + self.rng.random_range(1..account_count)) % account_count;
-            let transfer = Transfer {
-                sender: Account::new(sender),
-                recipient: Account::new(recipient),
-            };
-            self.replay(&workload.transaction, Some(&transfer));
+        for transfer in &transfers {
+            self.replay(&workload.transaction, Some(transfer));
         }
         self.replay(&workload.block_creation, None);
         for root in SAFE_ROOTS {
@@ -1275,6 +1364,7 @@ fn main() {
         block_number: 0,
         blocks_since_checkout: 0,
         rng: rand::rng(),
+        accounts: Accounts::new(&config),
         times: Vec::new(),
         checkout_times: Vec::new(),
         gc_times: Vec::new(),
@@ -1282,6 +1372,7 @@ fn main() {
 
     chain.last_committed_size = chain.committed_size();
     config.print();
+    config.print_accounts(&chain.accounts);
 
     for measured in [false, true] {
         let count = if measured {
