@@ -1294,11 +1294,13 @@ impl Chain<'_> {
                 .map_or_else(|| format!("backup {index}"), |name| (*name).to_owned());
             eprintln!(
                 "    {name:<22} commands {:>7}, node loads {:>7} in {:>8.2} ms, apply {:>8.2} ms, \
-                 queue depth mean {:>8.0} max {:>7}",
+                 warm {:>7} keys in {:>8.2} ms, queue depth mean {:>8.0} max {:>7}",
                 stats.commands,
                 stats.node_loads,
                 stats.node_load_nanos as f64 / 1e6,
                 stats.apply_nanos as f64 / 1e6,
+                stats.warm_keys,
+                stats.warm_nanos as f64 / 1e6,
                 stats.depth_sum as f64 / stats.commands as f64,
                 stats.depth_max,
             );
