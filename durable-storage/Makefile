@@ -35,7 +35,12 @@ else
 DROP_PAGE_CACHE ?= sync && echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
 endif
 
+# The prefetching of node paths is experimental, and off unless the environment sets it.
+ETHERLINK_WARM_THREADS ?= 8
+ETHERLINK_WARM_BATCH ?= 1024
+
 ETHERLINK_BENCH = RUN_ETHERLINK_BENCH=1 ETHERLINK_BENCH_DIR=$(ETHERLINK_CONTEXT_DIR) \
+	OCTEZ_NDS_WARM_THREADS=$(ETHERLINK_WARM_THREADS) OCTEZ_NDS_WARM_BATCH=$(ETHERLINK_WARM_BATCH) \
 	cargo bench --features rocksdb --bench etherlink_lifecycle -- --keep-prepopulated-context
 
 all: check test
