@@ -105,6 +105,17 @@ impl<KV> MerkleLayer<KV, Normal> {
         }
     }
 
+    /// Load the nodes on the path to `key`, without loading its value.
+    ///
+    /// The tree is logically unchanged. Failures are dropped, as the operation that needs the path
+    /// reports them.
+    pub(crate) fn warm(&self, key: &Key)
+    where
+        KV: ReadableKeyValueStore,
+    {
+        let _ = self.inner.tree.get(key, &self.inner.resolver);
+    }
+
     /// Load the Merkle layer from the given key-value store.
     pub fn checkout(persistence: Arc<KV>, root: CommitId) -> Result<Self, OperationalError>
     where

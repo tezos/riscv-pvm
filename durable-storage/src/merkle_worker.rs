@@ -160,6 +160,8 @@ pub mod stats {
         pub node_loads: u64,
         pub node_load_nanos: u64,
         pub apply_nanos: u64,
+        pub warm_nanos: u64,
+        pub warm_keys: u64,
         /// Sum of the queue depths seen after each receive.
         pub depth_sum: u64,
         pub depth_max: u64,
@@ -171,6 +173,8 @@ pub mod stats {
         pub(crate) node_loads: AtomicU64,
         pub(crate) node_load_nanos: AtomicU64,
         pub(crate) apply_nanos: AtomicU64,
+        pub(crate) warm_nanos: AtomicU64,
+        pub(crate) warm_keys: AtomicU64,
         pub(crate) depth_sum: AtomicU64,
         pub(crate) depth_max: AtomicU64,
     }
@@ -182,6 +186,8 @@ pub mod stats {
                 node_loads: self.node_loads.swap(0, Ordering::Relaxed),
                 node_load_nanos: self.node_load_nanos.swap(0, Ordering::Relaxed),
                 apply_nanos: self.apply_nanos.swap(0, Ordering::Relaxed),
+                warm_nanos: self.warm_nanos.swap(0, Ordering::Relaxed),
+                warm_keys: self.warm_keys.swap(0, Ordering::Relaxed),
                 depth_sum: self.depth_sum.swap(0, Ordering::Relaxed),
                 depth_max: self.depth_max.swap(0, Ordering::Relaxed),
             }
@@ -239,12 +245,21 @@ type DynCommand<KV> = dyn FnOnce(&mut MerkleLayer<KV, Normal>, &mut BTreeSet<Key
 /// To ensure this condition is upheld, the Merkle worker tracks potentially inconsistent keys,
 /// removing them once operations restoring consistency are handled. We ensure that no inconsistent
 /// keys exist, when at synchronisation points.
-struct Command<KV>(Box<DynCommand<KV>>);
+struct Command<KV> {
+    apply: Box<DynCommand<KV>>,
+
+    /// The key whose path the command descends, if it has one.
+    key: Option<Key>,
+}
 
 impl<KV> Command<KV> {
+    fn with_key(key: Option<Key>, apply: Box<DynCommand<KV>>) -> Self {
+        Self { apply, key }
+    }
+
     /// Apply this command to the Merkle layer.
     fn apply(self, layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>) {
-        self.0(layer, consistency);
+        (self.apply)(layer, consistency);
     }
 
     /// Construct a command that performs a [`MerkleLayer::write`].
@@ -252,27 +267,32 @@ impl<KV> Command<KV> {
     where
         KV: ReadableKeyValueStore,
     {
-        Self(Box::new(
-            move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| match layer
-                .write(&key, offset, &value)
-            {
-                Err(Error::Operational(OperationalError::CommitValueMissing {
-                    key: missing_key,
-                    source: _,
-                })) if key == missing_key => {
-                    // mark key as inconsistent
-                    consistency.insert(key);
-                }
-                Err(Error::InvalidArgument(InvalidArgumentError::OffsetTooLarge)) => {
-                    // mark key as inconsistent
-                    consistency.insert(key);
-                }
-                Ok(()) => {
-                    consistency.remove(&key);
-                }
-                Err(error) => panic!("Writing to the Merkle layer should succeed, got {error}"),
-            },
-        ))
+        Self::with_key(
+            Some(key.clone()),
+            Box::new(
+                move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
+                    match layer.write(&key, offset, &value) {
+                        Err(Error::Operational(OperationalError::CommitValueMissing {
+                            key: missing_key,
+                            source: _,
+                        })) if key == missing_key => {
+                            // mark key as inconsistent
+                            consistency.insert(key);
+                        }
+                        Err(Error::InvalidArgument(InvalidArgumentError::OffsetTooLarge)) => {
+                            // mark key as inconsistent
+                            consistency.insert(key);
+                        }
+                        Ok(()) => {
+                            consistency.remove(&key);
+                        }
+                        Err(error) => {
+                            panic!("Writing to the Merkle layer should succeed, got {error}")
+                        }
+                    }
+                },
+            ),
+        )
     }
 
     /// Construct a command that performs a [`MerkleLayer::set`].
@@ -280,23 +300,28 @@ impl<KV> Command<KV> {
     where
         KV: ReadableKeyValueStore,
     {
-        Self(Box::new(
-            move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| match layer
-                .set(&key, &value)
-            {
-                Err(OperationalError::CommitValueMissing {
-                    key: missing_key,
-                    source: _,
-                }) if key == missing_key => {
-                    // mark key as inconsistent
-                    consistency.insert(key);
-                }
-                Ok(()) => {
-                    consistency.remove(&key);
-                }
-                Err(error) => panic!("Setting in the Merkle layer should succeed, got {error}"),
-            },
-        ))
+        Self::with_key(
+            Some(key.clone()),
+            Box::new(
+                move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
+                    match layer.set(&key, &value) {
+                        Err(OperationalError::CommitValueMissing {
+                            key: missing_key,
+                            source: _,
+                        }) if key == missing_key => {
+                            // mark key as inconsistent
+                            consistency.insert(key);
+                        }
+                        Ok(()) => {
+                            consistency.remove(&key);
+                        }
+                        Err(error) => {
+                            panic!("Setting in the Merkle layer should succeed, got {error}")
+                        }
+                    }
+                },
+            ),
+        )
     }
 
     /// Construct a command that performs a [`MerkleLayer::delete`].
@@ -304,16 +329,19 @@ impl<KV> Command<KV> {
     where
         KV: ReadableKeyValueStore,
     {
-        Self(Box::new(
-            move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
-                layer
-                    .delete(&key)
-                    .expect("Deleting from the Merkle layer should succeed.");
+        Self::with_key(
+            Some(key.clone()),
+            Box::new(
+                move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
+                    layer
+                        .delete(&key)
+                        .expect("Deleting from the Merkle layer should succeed.");
 
-                // delete always restores consistency
-                consistency.remove(&key);
-            },
-        ))
+                    // delete always restores consistency
+                    consistency.remove(&key);
+                },
+            ),
+        )
     }
 
     /// Construct a command that performs a [`MerkleLayer::clone_with`].
@@ -328,17 +356,20 @@ impl<KV> Command<KV> {
     {
         let (sender, receiver) = oneshot::channel();
 
-        let this = Self(Box::new(
-            move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
-                assert!(
-                    consistency.is_empty(),
-                    "Inconsistent layer on clone: {consistency:?}"
-                );
+        let this = Self::with_key(
+            None,
+            Box::new(
+                move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
+                    assert!(
+                        consistency.is_empty(),
+                        "Inconsistent layer on clone: {consistency:?}"
+                    );
 
-                let result = layer.clone_with(store);
-                let _ = sender.send(result);
-            },
-        ));
+                    let result = layer.clone_with(store);
+                    let _ = sender.send(result);
+                },
+            ),
+        );
 
         let receive = || {
             receiver
@@ -357,11 +388,14 @@ impl<KV> Command<KV> {
     fn new_sync() -> (impl FnOnce() -> Result<(), OperationalError>, Self) {
         let (sender, receiver) = oneshot::channel();
 
-        let this = Self(Box::new(
-            move |_layer: &mut MerkleLayer<KV, Normal>, _consistency: &mut BTreeSet<Key>| {
-                let _ = sender.send(());
-            },
-        ));
+        let this = Self::with_key(
+            None,
+            Box::new(
+                move |_layer: &mut MerkleLayer<KV, Normal>, _consistency: &mut BTreeSet<Key>| {
+                    let _ = sender.send(());
+                },
+            ),
+        );
 
         let receive = || {
             receiver
@@ -379,17 +413,20 @@ impl<KV> Command<KV> {
     {
         let (sender, receiver) = oneshot::channel();
 
-        let this = Self(Box::new(
-            move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
-                assert!(
-                    consistency.is_empty(),
-                    "Inconsistent layer on hash: {consistency:?}"
-                );
+        let this = Self::with_key(
+            None,
+            Box::new(
+                move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
+                    assert!(
+                        consistency.is_empty(),
+                        "Inconsistent layer on hash: {consistency:?}"
+                    );
 
-                let result = layer.hash();
-                let _ = sender.send(result);
-            },
-        ));
+                    let result = layer.hash();
+                    let _ = sender.send(result);
+                },
+            ),
+        );
 
         let receive = || {
             receiver
@@ -398,6 +435,88 @@ impl<KV> Command<KV> {
         };
 
         (receive, this)
+    }
+}
+
+/// How a worker loads the paths of queued commands ahead of applying them.
+///
+/// Experimental: read from `OCTEZ_NDS_WARM_BATCH` and `OCTEZ_NDS_WARM_THREADS`, and off unless
+/// both are above one.
+#[derive(Clone, Copy)]
+struct Warming {
+    /// Commands taken from the queue at a time.
+    batch: usize,
+    /// Threads descending the paths of a batch.
+    threads: usize,
+    /// Fewer keys than this are not worth the threads.
+    min_keys: usize,
+}
+
+impl Warming {
+    fn configured() -> Self {
+        static CONFIGURED: std::sync::OnceLock<Warming> = std::sync::OnceLock::new();
+
+        *CONFIGURED.get_or_init(|| {
+            let read = |name: &str, default: usize| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(default)
+            };
+            let threads = read("OCTEZ_NDS_WARM_THREADS", 1);
+            let batch = if threads > 1 {
+                read("OCTEZ_NDS_WARM_BATCH", 1)
+            } else {
+                1
+            };
+            Warming {
+                batch,
+                threads,
+                min_keys: read("OCTEZ_NDS_WARM_MIN_KEYS", 16),
+            }
+        })
+    }
+
+    /// Load the nodes on the paths of the keys `batch` will touch, returning how many keys were
+    /// descended.
+    ///
+    /// Changes nothing but which nodes are loaded. Failures are dropped: the command that needs the
+    /// path reports them.
+    fn warm<KV: BackgroundReadableKeyValueStore>(
+        self,
+        layer: &MerkleLayer<KV, Normal>,
+        batch: &[Command<KV>],
+    ) -> usize {
+        let mut keys: Vec<&Key> = batch
+            .iter()
+            .filter_map(|command| command.key.as_ref())
+            .collect();
+        // Neighbouring keys share most of their path, so each thread takes a run of them rather
+        // than racing another thread to the same nodes.
+        keys.sort_unstable();
+        keys.dedup();
+
+        if keys.len() < self.min_keys {
+            return 0;
+        }
+
+        let per_thread = keys.len().div_ceil(self.threads);
+        std::thread::scope(|scope| {
+            let mut runs = keys.chunks(per_thread);
+            let first = runs.next();
+            for run in runs {
+                scope.spawn(move || {
+                    for key in run {
+                        layer.warm(key);
+                    }
+                });
+            }
+            for key in first.into_iter().flatten() {
+                layer.warm(key);
+            }
+        });
+
+        keys.len()
     }
 }
 
@@ -429,7 +548,7 @@ impl<KV> MerkleWorker<KV> {
     /// The provided handle is used to spawn the background worker thread.
     pub(crate) fn from_layer(async_handle: &Handle, layer: MerkleLayer<KV, Normal>) -> Self
     where
-        KV: Send + Sync + 'static,
+        KV: BackgroundReadableKeyValueStore,
     {
         let (sender, receiver) = mpsc::unbounded_channel();
 
@@ -444,9 +563,12 @@ impl<KV> MerkleWorker<KV> {
 
             let mut receiver: mpsc::UnboundedReceiver<Command<KV>> = receiver;
 
+            let warming = Warming::configured();
+            let mut batch = Vec::new();
+
             while let Some(cmd) = receiver.recv().await {
                 #[cfg(test_utils)]
-                let before = {
+                {
                     use std::sync::atomic::Ordering;
 
                     let depth = receiver.len() as u64;
@@ -456,27 +578,62 @@ impl<KV> MerkleWorker<KV> {
                     worker_counters
                         .depth_max
                         .fetch_max(depth, Ordering::Relaxed);
-                    (stats::thread_loads(), std::time::Instant::now())
-                };
+                }
 
-                cmd.apply(&mut layer, &mut consistency);
+                batch.push(cmd);
+                while batch.len() < warming.batch {
+                    match receiver.try_recv() {
+                        Ok(cmd) => batch.push(cmd),
+                        Err(_) => break,
+                    }
+                }
 
-                #[cfg(test_utils)]
-                {
-                    use std::sync::atomic::Ordering;
+                if batch.len() > 1 {
+                    #[cfg(test_utils)]
+                    let start = std::time::Instant::now();
 
-                    let ((count, nanos), start) = before;
-                    let (count_after, nanos_after) = stats::thread_loads();
-                    worker_counters.commands.fetch_add(1, Ordering::Relaxed);
-                    worker_counters
-                        .node_loads
-                        .fetch_add(count_after - count, Ordering::Relaxed);
-                    worker_counters
-                        .node_load_nanos
-                        .fetch_add(nanos_after - nanos, Ordering::Relaxed);
-                    worker_counters
-                        .apply_nanos
-                        .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    #[cfg_attr(
+                        not(test_utils),
+                        expect(unused_variables, reason = "Only the counters use it")
+                    )]
+                    let keys = warming.warm(&layer, &batch);
+
+                    #[cfg(test_utils)]
+                    {
+                        use std::sync::atomic::Ordering;
+
+                        worker_counters
+                            .warm_nanos
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        worker_counters
+                            .warm_keys
+                            .fetch_add(keys as u64, Ordering::Relaxed);
+                    }
+                }
+
+                for cmd in batch.drain(..) {
+                    #[cfg(test_utils)]
+                    let before = (stats::thread_loads(), std::time::Instant::now());
+
+                    cmd.apply(&mut layer, &mut consistency);
+
+                    #[cfg(test_utils)]
+                    {
+                        use std::sync::atomic::Ordering;
+
+                        let ((count, nanos), start) = before;
+                        let (count_after, nanos_after) = stats::thread_loads();
+                        worker_counters.commands.fetch_add(1, Ordering::Relaxed);
+                        worker_counters
+                            .node_loads
+                            .fetch_add(count_after - count, Ordering::Relaxed);
+                        worker_counters
+                            .node_load_nanos
+                            .fetch_add(nanos_after - nanos, Ordering::Relaxed);
+                        worker_counters
+                            .apply_nanos
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
                 }
             }
         });
@@ -808,5 +965,74 @@ mod tests {
         let layer_hash = merkle_layer.hash();
         let worker_hash = merkle_worker.hash().unwrap();
         prop_assert_eq!(layer_hash, worker_hash);
+    });
+    // Warming the paths of a batch must leave the outcome of applying it as it would have been:
+    // for keys that exist, keys that do not, deletions, writes that are rejected, and keys whose
+    // path an earlier command of the batch reshapes.
+    kv_test!(warming_changes_no_outcome, KV: super::BackgroundPersistentKeyValueStore, {
+        use std::collections::BTreeSet;
+
+        use super::Command;
+        use super::Warming;
+        use crate::storage::PersistentKeyValueStore;
+        use crate::storage::TestKeyValueStoreSetup;
+
+        let key = |i: u16| Key::new(&i.to_be_bytes()).expect("Sizes less than KEY_MAX_SIZE");
+        let (_keepalive, repo) = KV::setup_repo();
+
+        let persistence = Arc::new(KV::new(&repo).unwrap());
+        let mut merkle = MerkleLayer::new(persistence.clone());
+        for i in 0..500 {
+            persistence.set(key(2 * i), b"value").unwrap();
+            merkle.set(&key(2 * i), b"value").unwrap();
+        }
+
+        let options = crate::storage::StoreOptions::default().without_node_data();
+        let commit = merkle.commit(&options).unwrap();
+        persistence.commit(&repo, &commit).unwrap();
+
+        let commands = || -> Vec<Command<KV>> {
+            let mut commands = Vec::new();
+            for i in 0..200 {
+                // Existing and new keys alternate, so insertions rebalance the paths of later ones.
+                commands.push(Command::new_set(key(3 * i), Bytes::from_static(b"new")));
+                commands.push(Command::new_delete(key(5 * i)));
+                commands.push(Command::new_write(key(7 * i), 2, Bytes::from_static(b"written")));
+                commands.push(Command::new_write(key(11 * i), 1000, Bytes::from_static(b"far")));
+            }
+            commands
+        };
+
+        let checkout = || {
+            let persistence = Arc::new(KV::checkout(&repo, &commit).unwrap());
+            MerkleLayer::checkout(persistence, commit).unwrap()
+        };
+        let mut warmed = checkout();
+        let mut plain = checkout();
+
+        let warming = Warming {
+            batch: usize::MAX,
+            threads: 4,
+            min_keys: 1,
+        };
+        let batch = commands();
+        assert!(warming.warm(&warmed, &batch) > 0);
+        assert_eq!(warmed.hash(), *commit.as_hash());
+
+        let mut warmed_consistency = BTreeSet::new();
+        for command in batch {
+            command.apply(&mut warmed, &mut warmed_consistency);
+        }
+        let mut plain_consistency = BTreeSet::new();
+        for command in commands() {
+            command.apply(&mut plain, &mut plain_consistency);
+        }
+
+        assert_eq!(warmed_consistency, plain_consistency);
+        assert_eq!(warmed.hash(), plain.hash());
+        assert_eq!(
+            warmed.commit(&options).unwrap(),
+            plain.commit(&options).unwrap()
+        );
     });
 }
