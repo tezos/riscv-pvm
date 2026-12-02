@@ -562,14 +562,17 @@ impl Default for LazyTreeId {
 
 impl Foldable<HashFold> for LazyTreeId {
     fn fold(&self, _builder: HashFold) -> <HashFold as Fold>::Folded {
-        if let Some(tree) = self.0.inner.get() {
-            return tree.hash();
+        // Mutable resolution clears the hash, so one that is still set is the hash of the tree
+        // held, loaded or not.
+        if let Some(hash) = self.0.hash() {
+            return *hash;
         }
 
         self.0
+            .inner
+            .get()
+            .expect("Tree should be present when the hash is absent")
             .hash()
-            .cloned()
-            .expect("ID should be present when tree is absent")
     }
 }
 
