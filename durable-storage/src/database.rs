@@ -15,6 +15,7 @@ use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 
 use bytes::BufMut;
 use bytes::Bytes;
@@ -175,6 +176,7 @@ impl<KV: TreeBackedKeyValueStore> Database<KV, Normal> {
         KV: BackgroundPersistentKeyValueStore,
     {
         self.inner.flush()?;
+        self.inner.buffered()?.reading = None;
 
         // Read before the nodes are written, so each is recorded as belonging to the commit being
         // made rather than to whatever came before it.
@@ -356,6 +358,11 @@ impl<KV: BackgroundReadableKeyValueStore, M: DatabaseMode> Database<KV, M> {
     ///
     /// Returns the number of bytes read.
     ///
+    /// In Normal mode, a value longer than [`MAX_FILE_CHUNK_SIZE`] is kept in memory once its first
+    /// [`MAX_FILE_CHUNK_SIZE`] bytes are read, so that the reads of its other chunks do not
+    /// retrieve it again. It is released when its end is read, when its key is modified, or when
+    /// the database is committed.
+    ///
     /// Fails if:
     ///  - The number of bytes to read is larger than [`MAX_FILE_CHUNK_SIZE`].
     ///  - The key does not exist.
@@ -371,6 +378,8 @@ impl<KV: BackgroundReadableKeyValueStore, M: DatabaseMode> Database<KV, M> {
     /// into the return value. `offset` specifies from where in the associated value to start
     /// reading.
     ///
+    /// A value read chunk by chunk is kept in memory as described in [`Database::read`].
+    ///
     /// Fails if:
     ///  - The number of bytes to read is larger than [`MAX_FILE_CHUNK_SIZE`].
     ///  - The key does not exist.
@@ -385,18 +394,7 @@ impl<KV: BackgroundReadableKeyValueStore, M: DatabaseMode> Database<KV, M> {
             Err(InvalidArgumentError::IoRequestTooLarge)?;
         }
 
-        let value = self.get(key)?;
-        let value_length = value.len();
-        if offset > value_length {
-            Err(InvalidArgumentError::OffsetTooLarge)?;
-        }
-
-        let end = offset.saturating_add(max_bytes).min(value_length);
-        let mut buf = vec![0u8; end - offset];
-        let written = value.read(offset, &mut buf);
-        debug_assert_eq!(written, buf.len());
-
-        Ok(buf)
+        M::read_bytes(self, key, offset, max_bytes)
     }
 
     /// Retrieve the length of the value associated with the provided key.
@@ -569,6 +567,31 @@ pub trait DatabaseMode: Mode {
         this: &Database<KV, Self>,
         key: &Key,
     ) -> Result<impl ValueRef, Error>;
+
+    /// See [`Database::read_bytes`]
+    fn read_bytes<KV: BackgroundReadableKeyValueStore>(
+        this: &Database<KV, Self>,
+        key: &Key,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, Error> {
+        read_value(&Self::get(this, key)?, offset, max_bytes)
+    }
+}
+
+/// Read up to `max_bytes` of `value`, starting at `offset`.
+fn read_value(value: &impl ValueRef, offset: usize, max_bytes: usize) -> Result<Vec<u8>, Error> {
+    let value_length = value.len();
+    if offset > value_length {
+        Err(InvalidArgumentError::OffsetTooLarge)?;
+    }
+
+    let end = offset.saturating_add(max_bytes).min(value_length);
+    let mut buf = vec![0u8; end - offset];
+    let written = value.read(offset, &mut buf);
+    debug_assert_eq!(written, buf.len());
+
+    Ok(buf)
 }
 
 impl DatabaseMode for Normal {
@@ -576,9 +599,16 @@ impl DatabaseMode for Normal {
         this: &Database<KV, Self>,
         key: &Key,
     ) -> Result<impl ValueRef, Error> {
-        this.inner.flush()?;
-        let as_ref = this.inner.persistent.get(key.as_ref())?;
-        Ok(AsRefValueRef(as_ref))
+        Ok(AsRefValueRef(this.inner.value(key)?))
+    }
+
+    fn read_bytes<KV: BackgroundReadableKeyValueStore>(
+        this: &Database<KV, Self>,
+        key: &Key,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, Error> {
+        this.inner.read_bytes(key, offset, max_bytes)
     }
 
     fn set<KV: BackgroundWriteableKeyValueStore>(
@@ -586,7 +616,7 @@ impl DatabaseMode for Normal {
         key: Key,
         data: Bytes,
     ) -> Result<(), Error> {
-        let (persistent, merkle, pending) = this.inner.parts_mut()?;
+        let (persistent, merkle, pending) = this.inner.parts_mut(&key)?;
         apply_chunked_write(persistent, merkle, pending)?;
 
         // A full chunk is how a value too large for one `set` starts.
@@ -611,7 +641,7 @@ impl DatabaseMode for Normal {
         data: Bytes,
     ) -> Result<usize, Error> {
         let written = data.len();
-        let (persistent, merkle, pending) = this.inner.parts_mut()?;
+        let (persistent, merkle, pending) = this.inner.parts_mut(&key)?;
 
         if let Some(chunked) = pending
             && chunked.key == key
@@ -640,7 +670,7 @@ impl DatabaseMode for Normal {
         // The pending chunked write is applied even if it is for this key: inserting and then
         // deleting a key can reshape the tree, and the root hash must match that of the other
         // modes.
-        let (persistent, merkle, pending) = this.inner.parts_mut()?;
+        let (persistent, merkle, pending) = this.inner.parts_mut(&key)?;
         apply_chunked_write(persistent, merkle, pending)?;
 
         persistent.delete(key.as_ref())?;
@@ -695,6 +725,33 @@ fn apply_chunked_write<KV: BackgroundWriteableKeyValueStore>(
     }
 }
 
+/// The value of a key in Normal mode
+enum NormalValue<V> {
+    /// Held in memory by the chunked read going through it
+    Cached(Bytes),
+
+    /// Retrieved from the store
+    Stored(V),
+}
+
+impl<V: AsRef<[u8]>> AsRef<[u8]> for NormalValue<V> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            NormalValue::Cached(value) => value,
+            NormalValue::Stored(value) => value.as_ref(),
+        }
+    }
+}
+
+/// What a [`NormalImpl`] holds in memory rather than in its store
+struct Buffered<KV: ReadableKeyValueStore> {
+    /// Not yet in the store or the Merkle tree.
+    pending: Option<PendingChunkedWrite<KV>>,
+
+    /// The key and value a chunked read is going through. Never of the key of `pending`.
+    reading: Option<(Key, Bytes)>,
+}
+
 /// Registry implementation for the [`Database`] mode
 ///
 /// The Merkle representation is selected by the store: a writeable store brings a
@@ -703,9 +760,8 @@ struct NormalImpl<KV: ReadableKeyValueStore> {
     persistent: Arc<KV>,
     merkle: KV::Merkle,
 
-    /// Not yet in `persistent` or `merkle`. Behind a lock as the operations that observe the
-    /// database, and so have to apply it, only borrow the database.
-    pending: Mutex<Option<PendingChunkedWrite<KV>>>,
+    /// Behind a lock as the operations that observe the database only borrow it.
+    buffered: Mutex<Buffered<KV>>,
 }
 
 impl<KV: ReadableKeyValueStore> NormalImpl<KV> {
@@ -713,7 +769,24 @@ impl<KV: ReadableKeyValueStore> NormalImpl<KV> {
         NormalImpl {
             persistent,
             merkle,
-            pending: Mutex::new(None),
+            buffered: Mutex::new(Buffered {
+                pending: None,
+                reading: None,
+            }),
+        }
+    }
+
+    fn buffered(&self) -> Result<MutexGuard<'_, Buffered<KV>>, OperationalError> {
+        self.buffered
+            .lock()
+            .map_err(|_| OperationalError::LockPoisoned)
+    }
+
+    /// Apply the pending chunked write, if there is one.
+    fn apply_pending(&self, buffered: &mut Buffered<KV>) -> Result<(), OperationalError> {
+        match buffered.pending.as_ref().map(|chunked| chunked.apply) {
+            Some(apply) => apply(&self.persistent, &self.merkle, &mut buffered.pending),
+            None => Ok(()),
         }
     }
 
@@ -722,28 +795,66 @@ impl<KV: ReadableKeyValueStore> NormalImpl<KV> {
     /// The lock is held throughout, so no other operation observes the store and the Merkle tree
     /// between the two being updated.
     fn flush(&self) -> Result<(), OperationalError> {
-        let mut pending = self
-            .pending
-            .lock()
-            .map_err(|_| OperationalError::LockPoisoned)?;
+        let mut buffered = self.buffered()?;
+        self.apply_pending(&mut buffered)
+    }
 
-        match pending.as_ref() {
-            Some(chunked) => (chunked.apply)(&self.persistent, &self.merkle, &mut pending),
-            None => Ok(()),
+    /// Look up the value of `key`, taking it from the chunked read if it is of that key.
+    fn value(&self, key: &Key) -> Result<NormalValue<impl AsRef<[u8]>>, Error> {
+        let cached = {
+            let mut buffered = self.buffered()?;
+            self.apply_pending(&mut buffered)?;
+
+            match &buffered.reading {
+                Some((cached, value)) if cached == key => Some(value.clone()),
+                _ => None,
+            }
+        };
+
+        match cached {
+            Some(value) => Ok(NormalValue::Cached(value)),
+            None => Ok(NormalValue::Stored(self.persistent.get(key.as_ref())?)),
         }
     }
 
-    /// Borrow the store, the Merkle representation and the pending chunked write.
+    /// See [`Database::read_bytes`]
+    fn read_bytes(&self, key: &Key, offset: usize, max_bytes: usize) -> Result<Vec<u8>, Error> {
+        let value = self.value(key)?;
+        let bytes = value.as_ref();
+        let read = read_value(&AsRefValueRef(bytes), offset, max_bytes)?;
+        let ends = offset + read.len() == bytes.len();
+
+        match &value {
+            NormalValue::Cached(_) if ends => self.buffered()?.reading = None,
+
+            // A full chunk short of the value is how a read of the whole value starts.
+            NormalValue::Stored(_) if offset == 0 && max_bytes == MAX_FILE_CHUNK_SIZE && !ends => {
+                self.buffered()?.reading = Some((key.clone(), Bytes::copy_from_slice(bytes)));
+            }
+
+            _ => {}
+        }
+
+        Ok(read)
+    }
+
+    /// Borrow the store, the Merkle representation and the pending chunked write, in order to
+    /// modify `key`. The value held by a chunked read of `key` is released.
     #[expect(clippy::type_complexity, reason = "Only destructured")]
     fn parts_mut(
         &mut self,
+        key: &Key,
     ) -> Result<(&KV, &KV::Merkle, &mut Option<PendingChunkedWrite<KV>>), OperationalError> {
-        let pending = self
-            .pending
+        let buffered = self
+            .buffered
             .get_mut()
             .map_err(|_| OperationalError::LockPoisoned)?;
 
-        Ok((&self.persistent, &self.merkle, pending))
+        if matches!(&buffered.reading, Some((cached, _)) if cached == key) {
+            buffered.reading = None;
+        }
+
+        Ok((&self.persistent, &self.merkle, &mut buffered.pending))
     }
 }
 
@@ -2640,7 +2751,161 @@ pub(crate) mod tests {
         database.into_trace()
     });
 
-    /// Operations over a few keys, in which large values are written chunk by chunk.
+    /// The reads a kernel issues to retrieve the first `chunks` chunks of a value.
+    fn chunked_reads(key: &Key, chunks: usize) -> Vec<DatabaseOperation> {
+        (0..chunks)
+            .map(|index| {
+                DatabaseOperation::Read(
+                    key.clone(),
+                    index * MAX_FILE_CHUNK_SIZE,
+                    MAX_FILE_CHUNK_SIZE,
+                )
+            })
+            .collect()
+    }
+
+    /// The key of the value held in memory by a chunked read.
+    fn chunked_read_key<KV: BackgroundReadableKeyValueStore>(
+        database: &Database<KV, Normal>,
+    ) -> Option<Key> {
+        let buffered = database
+            .inner
+            .buffered()
+            .expect("The lock should not be poisoned");
+        buffered.reading.as_ref().map(|(key, _)| key.clone())
+    }
+
+    kv_test!(test_database_chunked_read_holds_value, KV: BackgroundPersistentKeyValueStore, {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("Creating a Tokio runtime should succeed");
+        let handle = runtime.handle();
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut database = new_database::<KV>(handle, &repo);
+
+        let key = Key::new(b"large").expect("Size less than KEY_MAX_SIZE");
+        let other_key = Key::new(b"other").expect("Size less than KEY_MAX_SIZE");
+        let chunk_key = Key::new(b"chunk").expect("Size less than KEY_MAX_SIZE");
+        let value = test_value(2 * MAX_FILE_CHUNK_SIZE + 7, 0);
+        let other_value = test_value(MAX_FILE_CHUNK_SIZE + 1, 1);
+        let chunk_value = test_value(MAX_FILE_CHUNK_SIZE, 2);
+
+        for (key, value) in [(&key, &value), (&other_key, &other_value), (&chunk_key, &chunk_value)]
+        {
+            for operation in chunked_operations(key, value) {
+                apply_database_step(&mut database, &operation).expect("Applying should succeed");
+            }
+        }
+
+        let read = |database: &TracedDatabase<KV>, key: &Key, chunk: usize| {
+            database
+                .read_bytes(key, chunk * MAX_FILE_CHUNK_SIZE, MAX_FILE_CHUNK_SIZE)
+                .expect("Reading should succeed")
+        };
+
+        // Reads which do not start a chunked read.
+        read(&database, &chunk_key, 0);
+        read(&database, &key, 1);
+        database
+            .read_bytes(&key, 0, MAX_FILE_CHUNK_SIZE - 1)
+            .expect("Reading should succeed");
+        assert_eq!(chunked_read_key(database.inner()), None);
+
+        // The value is held until its end is read.
+        assert_eq!(read(&database, &key, 0), &value[..MAX_FILE_CHUNK_SIZE]);
+        assert_eq!(chunked_read_key(database.inner()), Some(key.clone()));
+        assert_eq!(
+            database.value_length(&key).expect("The value should exist"),
+            value.len()
+        );
+        assert_eq!(
+            read(&database, &key, 1),
+            &value[MAX_FILE_CHUNK_SIZE..2 * MAX_FILE_CHUNK_SIZE]
+        );
+        assert_eq!(chunked_read_key(database.inner()), Some(key.clone()));
+        assert_eq!(read(&database, &key, 2), &value[2 * MAX_FILE_CHUNK_SIZE..]);
+        assert_eq!(chunked_read_key(database.inner()), None);
+
+        // Another chunked read takes its place.
+        read(&database, &key, 0);
+        read(&database, &other_key, 0);
+        assert_eq!(chunked_read_key(database.inner()), Some(other_key.clone()));
+
+        // Only modifying its key releases it.
+        database
+            .set(key.clone(), Bytes::from_static(b"small"))
+            .expect("Setting should succeed");
+        assert_eq!(chunked_read_key(database.inner()), Some(other_key.clone()));
+        database
+            .write(other_key.clone(), 0, Bytes::from_static(b"start"))
+            .expect("Writing should succeed");
+        assert_eq!(chunked_read_key(database.inner()), None);
+
+        read(&database, &other_key, 0);
+        database.delete(other_key.clone()).expect("Deleting should succeed");
+        assert_eq!(chunked_read_key(database.inner()), None);
+
+        for operation in chunked_operations(&key, &value) {
+            apply_database_step(&mut database, &operation).expect("Applying should succeed");
+        }
+        read(&database, &key, 0);
+        database
+            .set(key.clone(), Bytes::from_static(b"small"))
+            .expect("Setting should succeed");
+        assert_eq!(chunked_read_key(database.inner()), None);
+        assert_eq!(read(&database, &key, 0), b"small");
+
+        // A commit releases it.
+        for operation in chunked_operations(&key, &value) {
+            apply_database_step(&mut database, &operation).expect("Applying should succeed");
+        }
+        read(&database, &key, 0);
+        assert_eq!(chunked_read_key(database.inner()), Some(key.clone()));
+        database.commit(&repo).expect("Commit should succeed");
+        assert_eq!(chunked_read_key(database.inner()), None);
+        assert_whole_value(database.inner(), &key, &value);
+
+        database.into_trace()
+    });
+
+    kv_test!(test_database_chunked_read_observes_updates, KV: BackgroundWriteableKeyValueStore, {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("Creating a Tokio runtime should succeed");
+        let handle = runtime.handle();
+        let (_keepalive, repo) = KV::setup_repo();
+
+        let key = Key::new(b"large").expect("Size less than KEY_MAX_SIZE");
+        let other_key = Key::new(b"other").expect("Size less than KEY_MAX_SIZE");
+        let value = test_value(3 * MAX_FILE_CHUNK_SIZE + 7, 0);
+        let tail = Bytes::from_static(b"tail");
+
+        let updates = [
+            vec![DatabaseOperation::Write(key.clone(), MAX_FILE_CHUNK_SIZE + 5, tail.clone())],
+            vec![DatabaseOperation::Write(key.clone(), value.len(), tail.clone())],
+            vec![DatabaseOperation::Write(key.clone(), value.len() + 1, tail.clone())],
+            vec![DatabaseOperation::Set(key.clone(), tail.clone())],
+            vec![DatabaseOperation::Delete(key.clone())],
+            chunked_operations(&key, &test_value(2 * MAX_FILE_CHUNK_SIZE, 1)),
+            chunked_operations(&other_key, &test_value(2 * MAX_FILE_CHUNK_SIZE + 3, 2)),
+        ];
+
+        updates.map(|update| {
+            let mut operations = chunked_operations(&key, &value);
+            operations.extend(chunked_reads(&key, 2));
+            operations.extend(update);
+            operations.push(DatabaseOperation::Exists(key.clone()));
+            operations.push(DatabaseOperation::ValueLength(key.clone()));
+            operations.extend(chunked_reads(&key, 5).into_iter().skip(1));
+            operations.extend(chunked_reads(&key, 5));
+
+            check_batched::<KV>(handle, &repo, &operations)
+        })
+    });
+
+    /// Operations over a few keys, in which large values are written and read chunk by chunk.
     fn batched_operations_strategy() -> impl Strategy<Value = Vec<DatabaseOperation>> {
         let key =
             || (0..3u8).prop_map(|index| Key::new(&[index]).expect("Size less than KEY_MAX_SIZE"));
@@ -2669,8 +2934,13 @@ pub(crate) mod tests {
         let read = (key(), 0..4 * MAX_FILE_CHUNK_SIZE, 0..=MAX_FILE_CHUNK_SIZE)
             .prop_map(|(key, offset, len)| vec![DatabaseOperation::Read(key, offset, len)]);
 
+        // Reading fewer chunks than the value has leaves it held for whichever operation comes
+        // next.
+        let chunked_read = (key(), 1..6usize).prop_map(|(key, chunks)| chunked_reads(&key, chunks));
+
         let step = prop_oneof![
             8 => chunked,
+            4 => chunked_read,
             3 => write,
             2 => read,
             2 => key().prop_map(|key| vec![DatabaseOperation::Delete(key)]),
