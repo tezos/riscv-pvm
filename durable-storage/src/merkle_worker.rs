@@ -110,6 +110,85 @@ impl<KV: ReadableKeyValueStore> MerkleHandle<KV> for CommittedRoot {
     }
 }
 
+/// Counters for measuring what the Merkle workers do.
+#[cfg(test_utils)]
+pub mod stats {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    /// Buckets of the node load histogram: bucket `i` counts loads of `[2^i, 2^(i+1))` ns.
+    const BUCKETS: usize = 40;
+
+    static HISTOGRAM: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
+
+    thread_local! {
+        /// Node loads made by this thread: count and nanoseconds.
+        static LOADS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    /// Record one node load.
+    pub(crate) fn record_node_load(elapsed: Duration) {
+        let nanos = elapsed.as_nanos() as u64;
+        LOADS.with(|loads| {
+            let (count, total) = loads.get();
+            loads.set((count + 1, total + nanos));
+        });
+        let bucket = (63 - nanos.max(1).leading_zeros() as usize).min(BUCKETS - 1);
+        HISTOGRAM[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn thread_loads() -> (u64, u64) {
+        LOADS.with(Cell::get)
+    }
+
+    /// Take the node load histogram, as `(lower bound in ns, count)` pairs.
+    pub fn take_histogram() -> Vec<(u64, u64)> {
+        HISTOGRAM
+            .iter()
+            .enumerate()
+            .map(|(bucket, count)| (1u64 << bucket, count.swap(0, Ordering::Relaxed)))
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    }
+
+    /// What one worker did since its counters were last taken.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct WorkerStats {
+        pub commands: u64,
+        pub node_loads: u64,
+        pub node_load_nanos: u64,
+        pub apply_nanos: u64,
+        /// Sum of the queue depths seen after each receive.
+        pub depth_sum: u64,
+        pub depth_max: u64,
+    }
+
+    #[derive(Debug, Default)]
+    pub(crate) struct WorkerCounters {
+        pub(crate) commands: AtomicU64,
+        pub(crate) node_loads: AtomicU64,
+        pub(crate) node_load_nanos: AtomicU64,
+        pub(crate) apply_nanos: AtomicU64,
+        pub(crate) depth_sum: AtomicU64,
+        pub(crate) depth_max: AtomicU64,
+    }
+
+    impl WorkerCounters {
+        pub(crate) fn take(&self) -> WorkerStats {
+            WorkerStats {
+                commands: self.commands.swap(0, Ordering::Relaxed),
+                node_loads: self.node_loads.swap(0, Ordering::Relaxed),
+                node_load_nanos: self.node_load_nanos.swap(0, Ordering::Relaxed),
+                apply_nanos: self.apply_nanos.swap(0, Ordering::Relaxed),
+                depth_sum: self.depth_sum.swap(0, Ordering::Relaxed),
+                depth_max: self.depth_max.swap(0, Ordering::Relaxed),
+            }
+        }
+    }
+}
+
 /// Alias for the inner workings of the [`Command`] struct to make Clippy happy
 type DynCommand<KV> = dyn FnOnce(&mut MerkleLayer<KV, Normal>, &mut BTreeSet<Key>) + Send;
 
@@ -328,6 +407,9 @@ impl<KV> Command<KV> {
 pub struct MerkleWorker<KV> {
     /// Send end of the command channel that is connected to the background worker thread
     sender: mpsc::UnboundedSender<Command<KV>>,
+
+    #[cfg(test_utils)]
+    counters: Arc<stats::WorkerCounters>,
 }
 
 impl<KV> MerkleWorker<KV> {
@@ -351,6 +433,11 @@ impl<KV> MerkleWorker<KV> {
     {
         let (sender, receiver) = mpsc::unbounded_channel();
 
+        #[cfg(test_utils)]
+        let counters = Arc::new(stats::WorkerCounters::default());
+        #[cfg(test_utils)]
+        let worker_counters = counters.clone();
+
         async_handle.spawn(async move {
             let mut layer = layer;
             let mut consistency = BTreeSet::new();
@@ -358,11 +445,47 @@ impl<KV> MerkleWorker<KV> {
             let mut receiver: mpsc::UnboundedReceiver<Command<KV>> = receiver;
 
             while let Some(cmd) = receiver.recv().await {
+                #[cfg(test_utils)]
+                let before = {
+                    use std::sync::atomic::Ordering;
+
+                    let depth = receiver.len() as u64;
+                    worker_counters
+                        .depth_sum
+                        .fetch_add(depth, Ordering::Relaxed);
+                    worker_counters
+                        .depth_max
+                        .fetch_max(depth, Ordering::Relaxed);
+                    (stats::thread_loads(), std::time::Instant::now())
+                };
+
                 cmd.apply(&mut layer, &mut consistency);
+
+                #[cfg(test_utils)]
+                {
+                    use std::sync::atomic::Ordering;
+
+                    let ((count, nanos), start) = before;
+                    let (count_after, nanos_after) = stats::thread_loads();
+                    worker_counters.commands.fetch_add(1, Ordering::Relaxed);
+                    worker_counters
+                        .node_loads
+                        .fetch_add(count_after - count, Ordering::Relaxed);
+                    worker_counters
+                        .node_load_nanos
+                        .fetch_add(nanos_after - nanos, Ordering::Relaxed);
+                    worker_counters
+                        .apply_nanos
+                        .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
             }
         });
 
-        MerkleWorker { sender }
+        MerkleWorker {
+            sender,
+            #[cfg(test_utils)]
+            counters,
+        }
     }
 
     /// See [`MerkleLayer::clone_with`].
@@ -415,6 +538,12 @@ impl<KV> MerkleWorker<KV> {
             .map_err(|_error| OperationalError::WorkerThreadDied)?;
 
         receive()
+    }
+
+    /// Take this worker's counters.
+    #[cfg(test_utils)]
+    pub(crate) fn take_stats(&self) -> stats::WorkerStats {
+        self.counters.take()
     }
 
     /// Non-blocking version of [`MerkleLayer::write`].

@@ -240,6 +240,21 @@ pub struct MerkleStore {
     /// The edges and the write log are kept out of it, so that the scans of a collection do not
     /// evict nodes.
     node_cache: Option<NodeCache>,
+
+    /// The options the store was opened with, kept for the statistics they collect.
+    #[cfg(rocksdb_test_utils)]
+    options: Option<OpenOptions>,
+}
+
+/// The options of an open store.
+#[cfg(rocksdb_test_utils)]
+struct OpenOptions(rocksdb::Options);
+
+#[cfg(rocksdb_test_utils)]
+impl std::fmt::Debug for OpenOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenOptions")
+    }
 }
 
 /// Holds a store for as long as a reclaim is running, and lowers its flag when that ends.
@@ -327,6 +342,12 @@ impl MerkleStore {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// The RocksDB statistics of the store, if `OCTEZ_NDS_ROCKSDB_STATISTICS` enabled them.
+    #[cfg(rocksdb_test_utils)]
+    pub fn statistics(&self) -> Option<String> {
+        self.options.as_ref()?.0.get_statistics()
     }
 
     /// Store `data` as the node body under `key`.
@@ -1027,6 +1048,16 @@ pub fn open_shared(
     // opened before one of them existed has to gain it.
     options.create_missing_column_families(true);
 
+    #[cfg(rocksdb_test_utils)]
+    {
+        if std::env::var_os("OCTEZ_NDS_ROCKSDB_STATISTICS").is_some() {
+            options.enable_statistics();
+        }
+        if std::env::var_os("OCTEZ_NDS_ROCKSDB_MMAP_READS").is_some() {
+            options.set_allow_mmap_reads(true);
+        }
+    }
+
     let db = rocksdb::DB::open_cf_descriptors(
         &options,
         &key,
@@ -1060,6 +1091,8 @@ pub fn open_shared(
             cache: node_cache,
             capacity: config.node_cache_capacity,
         }),
+        #[cfg(rocksdb_test_utils)]
+        options: Some(OpenOptions(options)),
     });
 
     let mut open = open_stores()
@@ -1124,6 +1157,8 @@ pub fn open_read_only(path: &Path) -> Result<Arc<MerkleStore>, OperationalError>
         path: path.to_path_buf(),
         store_id: std::sync::atomic::AtomicU64::new(StoreId::next().raw()),
         node_cache: None,
+        #[cfg(rocksdb_test_utils)]
+        options: None,
     }))
 }
 
