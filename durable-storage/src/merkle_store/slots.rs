@@ -383,10 +383,12 @@ mod tests {
 
     use super::super::open_shared;
     use super::*;
+    use crate::repo::RepositoryConfig;
 
     /// A store with one node in it, and somewhere to put slots.
     fn fixture(tmp: &TestableTmpdir) -> (std::sync::Arc<MerkleStore>, PathBuf) {
-        let store = open_shared(&tmp.path().join("merkle")).expect("opening should succeed");
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
         store.set(b"key", b"body").expect("setting should succeed");
 
         (store, tmp.path().join("slots"))
@@ -454,7 +456,8 @@ mod tests {
             .expect("setting should succeed");
         drop(store);
 
-        let opened = open_shared(&slot_path(&slots_dir, slot)).expect("the slot should open");
+        let opened = open_shared(&slot_path(&slots_dir, slot), RepositoryConfig::default())
+            .expect("the slot should open");
         assert_eq!(
             opened
                 .get(b"key")
@@ -552,7 +555,8 @@ mod tests {
         restore_from_slot(&slot_path(&slots_dir, slot), &store_dir)
             .expect("restoring should succeed");
 
-        let recovered = open_shared(&store_dir).expect("the recovered store should open");
+        let recovered = open_shared(&store_dir, RepositoryConfig::default())
+            .expect("the recovered store should open");
         assert_eq!(
             recovered
                 .get(b"key")
@@ -581,7 +585,8 @@ mod tests {
         restore_from_slot(&slot_path(&slots_dir, slot), &store_dir)
             .expect("restoring should succeed");
 
-        let recovered = open_shared(&store_dir).expect("the recovered store should open");
+        let recovered = open_shared(&store_dir, RepositoryConfig::default())
+            .expect("the recovered store should open");
         assert!(
             recovered.has_collected(),
             "a store restored from a slot taken after collecting should remember it"
@@ -605,7 +610,8 @@ mod tests {
         restore_from_slot(&slot_path(&slots_dir, slot), &store_dir)
             .expect("restoring should succeed");
 
-        let recovered = open_shared(&store_dir).expect("the recovered store should open");
+        let recovered = open_shared(&store_dir, RepositoryConfig::default())
+            .expect("the recovered store should open");
         assert!(
             !recovered.has_collected(),
             "a store restored from a slot taken before collecting should not claim it collected"
