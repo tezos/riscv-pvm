@@ -1412,6 +1412,93 @@ pub(super) mod tests {
         assert_pairs_absent::<KV>(&registry, src_index, &src_pairs);
     });
 
+    /// Write a value of two full chunks to a database, which leaves all of it pending.
+    fn write_pending_value<KV: BackgroundWriteableKeyValueStore>(
+        registry: &mut Registry<KV, Normal>,
+        db_index: usize,
+    ) -> (Key, Vec<u8>) {
+        use tezos_smart_rollup_constants::core::MAX_FILE_CHUNK_SIZE;
+
+        let key = Key::new(b"large").expect("Size less than KEY_MAX_SIZE");
+        let value: Vec<u8> = (0..2 * MAX_FILE_CHUNK_SIZE)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let (first, second) = value.split_at(MAX_FILE_CHUNK_SIZE);
+
+        let database = &mut registry.databases[db_index];
+        database
+            .set(key.clone(), Bytes::copy_from_slice(first))
+            .expect("Setting should succeed");
+        database
+            .write(key.clone(), first.len(), Bytes::copy_from_slice(second))
+            .expect("Appending should succeed");
+
+        (key, value)
+    }
+
+    fn assert_chunked_value<KV: BackgroundWriteableKeyValueStore>(
+        registry: &Registry<KV, Normal>,
+        db_index: usize,
+        key: &Key,
+        value: &[u8],
+    ) {
+        use tezos_smart_rollup_constants::core::MAX_FILE_CHUNK_SIZE;
+
+        let database = &registry.databases[db_index];
+        assert_eq!(
+            database.value_length(key).expect("The value should exist"),
+            value.len()
+        );
+
+        for (index, chunk) in value.chunks(MAX_FILE_CHUNK_SIZE).enumerate() {
+            let read = database
+                .read_bytes(key, index * MAX_FILE_CHUNK_SIZE, MAX_FILE_CHUNK_SIZE)
+                .expect("Reading should succeed");
+            assert_eq!(read.as_ref(), chunk);
+        }
+    }
+
+    kv_test!(test_copy_database_with_pending_chunked_write, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo);
+
+        let (key, value) = write_pending_value::<KV>(&mut registry, 0);
+
+        registry.copy_database(0, 1).expect("Copying should succeed");
+
+        assert_chunked_value::<KV>(&registry, 1, &key, &value);
+        assert_chunked_value::<KV>(&registry, 0, &key, &value);
+        assert_eq!(
+            registry.databases[0].hash().expect("Hashing should succeed"),
+            registry.databases[1].hash().expect("Hashing should succeed")
+        );
+    });
+
+    kv_test!(test_move_database_with_pending_chunked_write, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo);
+
+        // Hashing applies the value, which gives the root to expect of the moved database.
+        write_pending_value::<KV>(&mut registry, 1);
+        let expected_hash = registry.databases[1].hash().expect("Hashing should succeed");
+
+        let (key, value) = write_pending_value::<KV>(&mut registry, 0);
+
+        registry.move_database(0, 1).expect("Moving should succeed");
+
+        assert!(
+            !registry.databases[0]
+                .exists(&key)
+                .expect("Checking source should succeed"),
+            "Key should not exist in source after move."
+        );
+        assert_eq!(
+            registry.databases[1].hash().expect("Hashing should succeed"),
+            expected_hash
+        );
+        assert_chunked_value::<KV>(&registry, 1, &key, &value);
+    });
+
     kv_test!(test_database_operations_same_index, KV: BackgroundWriteableKeyValueStore, {
         let (_keepalive, repo) = KV::setup_repo();
         let mut registry = setup_size_2_registry::<KV>(repo);
