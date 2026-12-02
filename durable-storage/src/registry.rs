@@ -1050,8 +1050,20 @@ impl LazyRuntime {
     /// async context. That is precisely where a read-only registry is upgraded to a writeable one.
     fn handle(&self) -> Result<&Handle, OperationalError> {
         let runtime = self.0.get_or_try_init(|| {
+            #[cfg(not(test_utils))]
+            let worker_threads = 1;
+            #[cfg(test_utils)]
+            let worker_threads =
+                std::env::var("OCTEZ_NDS_WORKER_THREADS")
+                    .ok()
+                    .map_or(1, |threads| {
+                        threads
+                            .parse()
+                            .expect("OCTEZ_NDS_WORKER_THREADS should be a number")
+                    });
+
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
+                .worker_threads(worker_threads)
                 .build()
                 .map_err(|error| OperationalError::WorkerRuntimeCreationFailed { error })
         })?;

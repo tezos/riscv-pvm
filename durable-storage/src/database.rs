@@ -204,6 +204,12 @@ impl<KV: TreeBackedKeyValueStore> Database<KV, Normal> {
         self.inner.flush()?;
         self.inner.merkle.sync()
     }
+
+    /// Take the counters of this database's Merkle worker.
+    #[cfg(test_utils)]
+    pub fn take_merkle_stats(&self) -> crate::merkle_worker::stats::WorkerStats {
+        self.inner.merkle.take_stats()
+    }
 }
 
 /// A database commit whose values are checkpointed, but whose Merkle tree is not yet hashed and

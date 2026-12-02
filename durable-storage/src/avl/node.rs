@@ -1109,9 +1109,12 @@ impl<TreeId: Loadable, DataId: DataLoadable> Loadable for Node<TreeId, DataId, N
             right,
             data,
         } = {
-            let bytes = store
-                .node_get(id)
-                .map_err(|error| missing_node(id, error))?;
+            #[cfg(test_utils)]
+            let start = std::time::Instant::now();
+            let bytes = store.node_get(id);
+            #[cfg(test_utils)]
+            crate::merkle_worker::stats::record_node_load(start.elapsed());
+            let bytes = bytes.map_err(|error| missing_node(id, error))?;
             deserialise(bytes.as_ref())?
         };
 
