@@ -24,9 +24,12 @@ use crate::journal::Seq;
 use crate::merkle_store::MerkleStore;
 use crate::storage::StoreId;
 
-/// The default of [`RepositoryConfig::node_cache_capacity`], which is the size of the block cache
-/// RocksDB creates when given none.
-const DEFAULT_NODE_CACHE_CAPACITY: usize = 32 << 20;
+/// The default of [`RepositoryConfig::node_cache_capacity`].
+///
+/// The smallest capacity that keeps most of the throughput gained over RocksDB's own 32 MiB in the
+/// Etherlink lifecycle benchmark, at 1,000 transfers per block drawn with a Zipf exponent of 0.7.
+/// The figures are in the message of the commit that set it.
+const DEFAULT_NODE_CACHE_CAPACITY: usize = 1 << 30;
 
 /// How a repository is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
