@@ -14,9 +14,11 @@ pub(crate) mod value_ref;
 use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use bytes::BufMut;
 use bytes::Bytes;
+use bytes::BytesMut;
 use octez_riscv_data::codec;
 use octez_riscv_data::foldable::Fold;
 use octez_riscv_data::foldable::Foldable;
@@ -84,9 +86,9 @@ pub struct Database<KV: ReadableKeyValueStore, M: Mode> {
 impl<KV: TreeBackedKeyValueStore> Database<KV, Normal> {
     /// Construct a new, empty database backed by `repo`.
     ///
-    /// The returned database owns an isolated working state. Mutations are applied immediately to
-    /// that working state and are not persisted as a named snapshot until [`Database::commit`] is
-    /// called.
+    /// The returned database owns an isolated working state. Mutations are applied to that working
+    /// state, at the latest when it is next observed, and are not persisted as a named snapshot
+    /// until [`Database::commit`] is called.
     pub fn try_new(handle: &Handle, repo: &KV::Repo) -> Result<Self, OperationalError>
     where
         KV: BackgroundWriteableKeyValueStore,
@@ -97,7 +99,7 @@ impl<KV: TreeBackedKeyValueStore> Database<KV, Normal> {
         let merkle = MerkleWorker::new(handle, persistent.clone());
 
         Ok(Database {
-            inner: NormalImpl { persistent, merkle },
+            inner: NormalImpl::new(persistent, merkle),
         })
     }
 
@@ -105,7 +107,7 @@ impl<KV: TreeBackedKeyValueStore> Database<KV, Normal> {
     #[cfg(test_utils)]
     pub fn new_raw(persistent: Arc<KV>, merkle: MerkleWorker<KV>) -> Self {
         Database {
-            inner: NormalImpl { persistent, merkle },
+            inner: NormalImpl::new(persistent, merkle),
         }
     }
 
@@ -123,7 +125,7 @@ impl<KV: TreeBackedKeyValueStore> Database<KV, Normal> {
         let merkle = MerkleWorker::checkout(handle, persistent.clone(), commit_id)?;
 
         Ok(Database {
-            inner: NormalImpl { persistent, merkle },
+            inner: NormalImpl::new(persistent, merkle),
         })
     }
 
@@ -136,13 +138,15 @@ impl<KV: TreeBackedKeyValueStore> Database<KV, Normal> {
     where
         KV: BackgroundWriteableKeyValueStore,
     {
+        self.inner.flush()?;
+
         let persistent = self.inner.persistent.try_clone(repo)?;
         let persistent = Arc::new(persistent);
 
         let merkle = self.inner.merkle.clone_with(handle, persistent.clone())?;
 
         Ok(Database {
-            inner: NormalImpl { persistent, merkle },
+            inner: NormalImpl::new(persistent, merkle),
         })
     }
 
@@ -170,6 +174,8 @@ impl<KV: TreeBackedKeyValueStore> Database<KV, Normal> {
     where
         KV: BackgroundPersistentKeyValueStore,
     {
+        self.inner.flush()?;
+
         // Read before the nodes are written, so each is recorded as belonging to the commit being
         // made rather than to whatever came before it.
         let seq = self.inner.persistent.next_commit_seq(repo)?;
@@ -193,6 +199,7 @@ impl<KV: TreeBackedKeyValueStore> Database<KV, Normal> {
     /// from the cost of hashing.
     #[cfg(test_utils)]
     pub fn wait_for_merkle(&self) -> Result<(), OperationalError> {
+        self.inner.flush()?;
         self.inner.merkle.sync()
     }
 }
@@ -276,10 +283,7 @@ impl<KV: ReadOnlyKeyValueStore> Database<KV, Normal> {
         let persistent = Arc::new(KV::checkout_read_only(repo, &commit_id)?);
 
         Ok(Database {
-            inner: NormalImpl {
-                persistent,
-                merkle: CommittedRoot::from(commit_id),
-            },
+            inner: NormalImpl::new(persistent, CommittedRoot::from(commit_id)),
         })
     }
 
@@ -294,10 +298,7 @@ impl<KV: ReadOnlyKeyValueStore> Database<KV, Normal> {
         let persistent = Arc::new(KV::checkout_read_only(repo, &checkpoint)?);
 
         Ok(Database {
-            inner: NormalImpl {
-                persistent,
-                merkle: CommittedRoot::partial(),
-            },
+            inner: NormalImpl::new(persistent, CommittedRoot::partial()),
         })
     }
 
@@ -307,10 +308,7 @@ impl<KV: ReadOnlyKeyValueStore> Database<KV, Normal> {
     /// unlike [`Database::try_clone_with`], which copies a working state.
     pub fn clone_read_only(&self) -> Self {
         Database {
-            inner: NormalImpl {
-                persistent: self.inner.persistent.clone(),
-                merkle: self.inner.merkle,
-            },
+            inner: NormalImpl::new(self.inner.persistent.clone(), self.inner.merkle),
         }
     }
 
@@ -333,7 +331,7 @@ impl<KV: ReadOnlyKeyValueStore> Database<KV, Normal> {
         let merkle = MerkleWorker::checkout(handle, persistent.clone(), commit_id)?;
 
         Ok(Database {
-            inner: NormalImpl { persistent, merkle },
+            inner: NormalImpl::new(persistent, merkle),
         })
     }
 }
@@ -423,6 +421,11 @@ impl<KV: BackgroundWriteableKeyValueStore, M: DatabaseMode> Database<KV, M> {
     /// Inserts the value associated with the provided key, replacing any data already associated
     /// with the key.
     ///
+    /// In Normal mode, a set of exactly [`MAX_FILE_CHUNK_SIZE`] bytes is held back so that the
+    /// [`Database::write`]s appending to it are applied with it, as a single write of the whole
+    /// value. It is applied by the first operation that does not extend it, which is also where an
+    /// operational failure of the set surfaces.
+    ///
     /// Fails if:
     ///  - The number of bytes to write is larger than [`MAX_FILE_CHUNK_SIZE`].
     pub fn set(&mut self, key: Key, data: Bytes) -> Result<(), Error> {
@@ -445,7 +448,7 @@ impl<KV: BackgroundWriteableKeyValueStore, M: DatabaseMode> Database<KV, M> {
     /// keys have the implicit length 0, so they are writeable.
     ///
     /// Non-zero offsets require checking the existence and length of an existing value, making
-    /// them more expensive.
+    /// them more expensive, unless they append to a [`Database::set`] that is still held back.
     ///
     /// Fails if:
     ///  - The number of bytes to write is larger than [`MAX_FILE_CHUNK_SIZE`].
@@ -475,6 +478,9 @@ impl<KV: BackgroundWriteableKeyValueStore, M: DatabaseMode> Database<KV, M> {
 
 impl<KV: ReadableKeyValueStore> Foldable<HashFold> for Database<KV, Normal> {
     fn fold(&self, _builder: HashFold) -> Hash {
+        self.inner
+            .flush()
+            .expect("Applying the pending chunked write should not fail");
         self.inner.merkle.hash().expect("Hashing should not fail")
     }
 }
@@ -503,7 +509,11 @@ impl<'normal, KV: BackgroundReadableKeyValueStore> ProvableExt<'normal, 'static,
     type Prover = Database<KV, Prove<'static>>;
 
     fn try_start_proof(&'normal self) -> Result<Self::Prover, OperationalError> {
-        let NormalImpl { persistent, merkle } = &self.inner;
+        self.inner.flush()?;
+
+        let NormalImpl {
+            persistent, merkle, ..
+        } = &self.inner;
 
         let merkle = merkle.start_proof(persistent.clone())?;
 
@@ -566,6 +576,7 @@ impl DatabaseMode for Normal {
         this: &Database<KV, Self>,
         key: &Key,
     ) -> Result<impl ValueRef, Error> {
+        this.inner.flush()?;
         let as_ref = this.inner.persistent.get(key.as_ref())?;
         Ok(AsRefValueRef(as_ref))
     }
@@ -575,8 +586,21 @@ impl DatabaseMode for Normal {
         key: Key,
         data: Bytes,
     ) -> Result<(), Error> {
-        this.inner.persistent.set(&key, &data)?;
-        this.inner.merkle.set(key, data)?;
+        let (persistent, merkle, pending) = this.inner.parts_mut()?;
+        apply_chunked_write(persistent, merkle, pending)?;
+
+        // A full chunk is how a value too large for one `set` starts.
+        if data.len() == MAX_FILE_CHUNK_SIZE {
+            *pending = Some(PendingChunkedWrite {
+                key,
+                data: BytesMut::from(data.as_ref()),
+                apply: apply_chunked_write::<KV>,
+            });
+            return Ok(());
+        }
+
+        persistent.set(&key, &data)?;
+        merkle.set(key, data)?;
         Ok(())
     }
 
@@ -587,8 +611,25 @@ impl DatabaseMode for Normal {
         data: Bytes,
     ) -> Result<usize, Error> {
         let written = data.len();
-        this.inner.persistent.write(&key, offset, &data)?;
-        this.inner.merkle.write(key, offset, data)?;
+        let (persistent, merkle, pending) = this.inner.parts_mut()?;
+
+        if let Some(chunked) = pending
+            && chunked.key == key
+            && chunked.data.len() == offset
+        {
+            chunked.data.extend_from_slice(&data);
+
+            // A short chunk is the last one.
+            if written < MAX_FILE_CHUNK_SIZE {
+                apply_chunked_write(persistent, merkle, pending)?;
+            }
+
+            return Ok(written);
+        }
+
+        apply_chunked_write(persistent, merkle, pending)?;
+        persistent.write(&key, offset, &data)?;
+        merkle.write(key, offset, data)?;
         Ok(written)
     }
 
@@ -596,15 +637,61 @@ impl DatabaseMode for Normal {
         this: &mut Database<KV, Self>,
         key: Key,
     ) -> Result<(), OperationalError> {
-        this.inner.persistent.delete(key.as_ref())?;
-        this.inner.merkle.delete(key)?;
+        // The pending chunked write is applied even if it is for this key: inserting and then
+        // deleting a key can reshape the tree, and the root hash must match that of the other
+        // modes.
+        let (persistent, merkle, pending) = this.inner.parts_mut()?;
+        apply_chunked_write(persistent, merkle, pending)?;
+
+        persistent.delete(key.as_ref())?;
+        merkle.delete(key)?;
         Ok(())
     }
 
     fn hash<KV: BackgroundReadableKeyValueStore>(
         this: &Database<KV, Self>,
     ) -> Result<Hash, OperationalError> {
+        this.inner.flush()?;
         this.inner.merkle.hash()
+    }
+}
+
+/// A [`Database::set`] of a full chunk, held back along with the appends that followed it so that
+/// they reach the store and the Merkle tree as one write of the whole value.
+struct PendingChunkedWrite<KV: ReadableKeyValueStore> {
+    key: Key,
+    data: BytesMut,
+
+    /// [`apply_chunked_write`], captured where the store is known to be writeable so that code
+    /// bounded on a readable store can apply the chunked write.
+    apply: ApplyChunkedWrite<KV>,
+}
+
+/// Signature of [`apply_chunked_write`]
+type ApplyChunkedWrite<KV> = fn(
+    &KV,
+    &<KV as ReadableKeyValueStore>::Merkle,
+    &mut Option<PendingChunkedWrite<KV>>,
+) -> Result<(), OperationalError>;
+
+/// Apply the pending chunked write, if there is one.
+///
+/// The store is written first, as the Merkle worker may load the value from it. The chunked write
+/// stays pending if that write fails.
+fn apply_chunked_write<KV: BackgroundWriteableKeyValueStore>(
+    persistent: &KV,
+    merkle: &MerkleWorker<KV>,
+    pending: &mut Option<PendingChunkedWrite<KV>>,
+) -> Result<(), OperationalError> {
+    let Some(chunked) = pending.as_ref() else {
+        return Ok(());
+    };
+
+    persistent.set(&chunked.key, &chunked.data)?;
+
+    match pending.take() {
+        Some(chunked) => merkle.set(chunked.key, chunked.data.freeze()),
+        None => Ok(()),
     }
 }
 
@@ -615,6 +702,49 @@ impl DatabaseMode for Normal {
 struct NormalImpl<KV: ReadableKeyValueStore> {
     persistent: Arc<KV>,
     merkle: KV::Merkle,
+
+    /// Not yet in `persistent` or `merkle`. Behind a lock as the operations that observe the
+    /// database, and so have to apply it, only borrow the database.
+    pending: Mutex<Option<PendingChunkedWrite<KV>>>,
+}
+
+impl<KV: ReadableKeyValueStore> NormalImpl<KV> {
+    fn new(persistent: Arc<KV>, merkle: KV::Merkle) -> Self {
+        NormalImpl {
+            persistent,
+            merkle,
+            pending: Mutex::new(None),
+        }
+    }
+
+    /// Apply the pending chunked write, if there is one.
+    ///
+    /// The lock is held throughout, so no other operation observes the store and the Merkle tree
+    /// between the two being updated.
+    fn flush(&self) -> Result<(), OperationalError> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| OperationalError::LockPoisoned)?;
+
+        match pending.as_ref() {
+            Some(chunked) => (chunked.apply)(&self.persistent, &self.merkle, &mut pending),
+            None => Ok(()),
+        }
+    }
+
+    /// Borrow the store, the Merkle representation and the pending chunked write.
+    #[expect(clippy::type_complexity, reason = "Only destructured")]
+    fn parts_mut(
+        &mut self,
+    ) -> Result<(&KV, &KV::Merkle, &mut Option<PendingChunkedWrite<KV>>), OperationalError> {
+        let pending = self
+            .pending
+            .get_mut()
+            .map_err(|_| OperationalError::LockPoisoned)?;
+
+        Ok((&self.persistent, &self.merkle, pending))
+    }
 }
 
 impl<KV: ReadableKeyValueStore> Database<KV, Prove<'static>> {
@@ -829,6 +959,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
+    use octez_riscv_data::hash::Hash;
     use octez_riscv_data::merkle_proof::FromProof;
     use octez_riscv_data::merkle_proof::proof_tree::MerkleProof;
     use octez_riscv_data::merkle_proof::proof_tree::MerkleProofLeaf;
@@ -844,6 +975,8 @@ pub(crate) mod tests {
     use tokio::runtime::Handle;
 
     use super::Database;
+    use super::DatabaseMode;
+    use super::Trace;
     use super::traced_database::TracedDatabase;
     use crate::avl::tree::Tree;
     use crate::database::MAX_VALUE_SIZE;
@@ -853,11 +986,17 @@ pub(crate) mod tests {
     use crate::key::Key;
     use crate::merkle_layer::MerkleLayer;
     use crate::merkle_worker::BackgroundPersistentKeyValueStore;
+    use crate::merkle_worker::BackgroundReadableKeyValueStore;
     use crate::merkle_worker::BackgroundWriteableKeyValueStore;
     use crate::merkle_worker::MerkleHandle;
     use crate::storage::TestKeyValueStoreSetup;
     use crate::storage::WriteableKeyValueStore;
     use crate::storage::kv_test;
+    use crate::test_helpers::database::DatabaseModel;
+    use crate::test_helpers::database::DatabaseOperation;
+    use crate::test_helpers::database::DatabaseReferenceModel;
+    use crate::test_helpers::database::apply_database_step;
+    use crate::test_helpers::database::check_and_apply_value_operation;
 
     fn new_database<KV: BackgroundWriteableKeyValueStore>(
         handle: &Handle,
@@ -1036,7 +1175,9 @@ pub(crate) mod tests {
         // Act
         let db =
             Database::<KV, _>::checkout(handle, &repo, commit).expect("Checkout should succeed");
-        let super::NormalImpl { merkle, persistent } = db.inner;
+        let super::NormalImpl {
+            merkle, persistent, ..
+        } = db.inner;
 
         let new_value = vec![1, 2, 3];
 
@@ -1120,7 +1261,9 @@ pub(crate) mod tests {
 
         // Act
         let db = Database::<KV, _>::checkout(handle, &repo, commit).expect("Checkout should succeed");
-        let super::NormalImpl { merkle, persistent } = db.inner;
+        let super::NormalImpl {
+            merkle, persistent, ..
+        } = db.inner;
 
         let new_value = vec![5, 6, 7];
         let offset = 2;
@@ -2161,6 +2304,398 @@ pub(crate) mod tests {
         assert_eq!(MAX_VALUE_SIZE, database.value_length(&key).unwrap());
 
         database.into_trace()
+    });
+
+    /// A value of `len` bytes, in which no two chunks are alike.
+    fn test_value(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8 ^ seed).collect()
+    }
+
+    /// The operations a kernel issues to store `value`: a `set` of the first chunk, then appends
+    /// of the others.
+    fn chunked_operations(key: &Key, value: &[u8]) -> Vec<DatabaseOperation> {
+        let mut chunks = value.chunks(MAX_FILE_CHUNK_SIZE);
+        let first = chunks.next().unwrap_or_default();
+
+        let mut operations = vec![DatabaseOperation::Set(
+            key.clone(),
+            Bytes::copy_from_slice(first),
+        )];
+
+        let mut offset = first.len();
+        for chunk in chunks {
+            operations.push(DatabaseOperation::Write(
+                key.clone(),
+                offset,
+                Bytes::copy_from_slice(chunk),
+            ));
+            offset += chunk.len();
+        }
+
+        operations
+    }
+
+    /// Assert that a database holds `expected` under `key`, reading it chunk by chunk.
+    fn assert_whole_value<KV: BackgroundReadableKeyValueStore, M: DatabaseMode>(
+        database: &Database<KV, M>,
+        key: &Key,
+        expected: &[u8],
+    ) {
+        assert_eq!(
+            database.value_length(key).expect("The value should exist"),
+            expected.len()
+        );
+
+        for (index, chunk) in expected.chunks(MAX_FILE_CHUNK_SIZE).enumerate() {
+            let read = database
+                .read_bytes(key, index * MAX_FILE_CHUNK_SIZE, MAX_FILE_CHUNK_SIZE)
+                .expect("Reading should succeed");
+            assert_eq!(read.as_ref(), chunk);
+        }
+    }
+
+    /// Apply `operations` to a database, checking each outcome against a model.
+    ///
+    /// The operations are also applied to a twin which is observed after each of them, so that it
+    /// never holds a set back, and to a Prove-mode database. All three must agree on every
+    /// outcome and on the root hash.
+    fn check_batched<KV: BackgroundWriteableKeyValueStore>(
+        handle: &Handle,
+        repo: &KV::Repo,
+        operations: &[DatabaseOperation],
+    ) -> (Trace, Trace) {
+        let mut database = new_database::<KV>(handle, repo);
+        let mut twin = new_database::<KV>(handle, repo);
+        let mut prover = new_prove_database::<KV>(Arc::new(
+            KV::new(repo).expect("Creating a persistence layer should succeed"),
+        ));
+        let mut model = DatabaseModel::default();
+
+        let probe = Key::new(b"probe").expect("Size less than KEY_MAX_SIZE");
+
+        for operation in operations {
+            let outcome = check_and_apply_value_operation(&mut database, &model, operation);
+
+            let twin_outcome =
+                apply_database_step(&mut twin, operation).expect("Applying should succeed");
+            twin.exists(&probe).expect("Existence check should succeed");
+            assert_eq!(outcome, twin_outcome, "{operation:?}");
+
+            let prover_outcome =
+                apply_database_step(&mut prover, operation).expect("Applying should succeed");
+            assert_eq!(outcome, prover_outcome, "{operation:?}");
+
+            model.apply(operation);
+        }
+
+        let hash = database.hash().expect("Hashing should succeed");
+        assert_eq!(hash, twin.hash().expect("Hashing should succeed"));
+        assert_eq!(hash, prover.hash().expect("Hashing should succeed"));
+
+        for (key, value) in &model.data {
+            assert_whole_value(database.inner(), key, value);
+            assert_whole_value(twin.inner(), key, value);
+        }
+
+        (database.into_trace(), twin.into_trace())
+    }
+
+    kv_test!(test_database_batched_set_equivalence, KV: BackgroundWriteableKeyValueStore, {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("Creating a Tokio runtime should succeed");
+        let handle = runtime.handle();
+        let (_keepalive, repo) = KV::setup_repo();
+
+        let lengths = [
+            MAX_FILE_CHUNK_SIZE - 1,
+            MAX_FILE_CHUNK_SIZE,
+            MAX_FILE_CHUNK_SIZE + 1,
+            3 * MAX_FILE_CHUNK_SIZE,
+            5 * MAX_FILE_CHUNK_SIZE + 100,
+            40 * MAX_FILE_CHUNK_SIZE + MAX_FILE_CHUNK_SIZE - 1,
+        ];
+
+        let mut operations = Vec::new();
+        for (index, length) in lengths.into_iter().enumerate() {
+            let key = Key::new(&[index as u8]).expect("Size less than KEY_MAX_SIZE");
+            operations.extend(chunked_operations(&key, &test_value(length, index as u8)));
+        }
+
+        // Overwrite a large value with another.
+        let key = Key::new(&[4]).expect("Size less than KEY_MAX_SIZE");
+        operations.extend(chunked_operations(
+            &key,
+            &test_value(2 * MAX_FILE_CHUNK_SIZE + 7, 99),
+        ));
+
+        check_batched::<KV>(handle, &repo, &operations)
+    });
+
+    // A value whose length is a multiple of `MAX_FILE_CHUNK_SIZE` ends on a full chunk, so nothing
+    // marks its end and it stays pending until the database is next observed.
+    kv_test!(test_database_pending_chunked_write_is_observed, KV: BackgroundPersistentKeyValueStore, {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("Creating a Tokio runtime should succeed");
+        let handle = runtime.handle();
+        let (_keepalive, repo) = KV::setup_repo();
+
+        let other_key = Key::new(b"other").expect("Size less than KEY_MAX_SIZE");
+        let key = Key::new(b"large").expect("Size less than KEY_MAX_SIZE");
+        let value = test_value(2 * MAX_FILE_CHUNK_SIZE, 0);
+
+        let write = |observe: bool| {
+            let mut database = new_database::<KV>(handle, &repo);
+            database
+                .set(other_key.clone(), Bytes::from_static(b"small"))
+                .expect("Setting should succeed");
+
+            for operation in chunked_operations(&key, &value) {
+                apply_database_step(&mut database, &operation).expect("Applying should succeed");
+                if observe {
+                    database.exists(&key).expect("Existence check should succeed");
+                }
+            }
+
+            database
+        };
+        let pending = || write(false);
+
+        let expected_hash = write(true).hash().expect("Hashing should succeed");
+
+        let database = pending();
+        assert_eq!(
+            database
+                .read_bytes(&key, MAX_FILE_CHUNK_SIZE, MAX_FILE_CHUNK_SIZE)
+                .expect("Reading should succeed"),
+            &value[MAX_FILE_CHUNK_SIZE..]
+        );
+
+        let database = pending();
+        assert!(database.exists(&key).expect("Existence check should succeed"));
+
+        let database = pending();
+        assert_eq!(
+            database.value_length(&key).expect("The value should exist"),
+            value.len()
+        );
+
+        let database = pending();
+        assert_eq!(database.hash().expect("Hashing should succeed"), expected_hash);
+
+        let database = pending();
+        assert_eq!(Hash::from_foldable(database.inner()), expected_hash);
+
+        let database = pending();
+        let commit_id = database.commit(&repo).expect("Commit should succeed");
+        assert_eq!(*commit_id.as_hash(), expected_hash);
+        let checked_out = Database::<KV, Normal>::checkout(handle, &repo, commit_id)
+            .expect("Checkout should succeed");
+        assert_whole_value(&checked_out, &key, &value);
+
+        let database = pending();
+        let clone = database
+            .inner()
+            .try_clone_with(handle, &repo)
+            .expect("Cloning should succeed");
+        assert_whole_value(&clone, &key, &value);
+        assert_eq!(clone.hash().expect("Hashing should succeed"), expected_hash);
+
+        let database = pending();
+        let prover = database
+            .inner()
+            .try_start_proof()
+            .expect("Starting a proof should succeed");
+        assert_whole_value(&prover, &key, &value);
+        assert_eq!(prover.hash().expect("Hashing should succeed"), expected_hash);
+    });
+
+    kv_test!(test_database_pending_chunked_write_then_delete, KV: BackgroundWriteableKeyValueStore, {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("Creating a Tokio runtime should succeed");
+        let handle = runtime.handle();
+        let (_keepalive, repo) = KV::setup_repo();
+
+        // Enough keys for inserting and deleting another to rebalance the tree.
+        let mut operations: Vec<_> = (0..16u8)
+            .map(|index| {
+                let key = Key::new(&[2 * index]).expect("Size less than KEY_MAX_SIZE");
+                DatabaseOperation::Set(key, Bytes::from_static(b"small"))
+            })
+            .collect();
+
+        for index in [1, 31, 15] {
+            let key = Key::new(&[index]).expect("Size less than KEY_MAX_SIZE");
+            operations.extend(chunked_operations(
+                &key,
+                &test_value(2 * MAX_FILE_CHUNK_SIZE, index),
+            ));
+            operations.push(DatabaseOperation::Delete(key.clone()));
+            operations.push(DatabaseOperation::Exists(key));
+        }
+
+        check_batched::<KV>(handle, &repo, &operations)
+    });
+
+    kv_test!(test_database_batched_set_fallbacks, KV: BackgroundWriteableKeyValueStore, {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("Creating a Tokio runtime should succeed");
+        let handle = runtime.handle();
+        let (_keepalive, repo) = KV::setup_repo();
+
+        let key = Key::new(b"large").expect("Size less than KEY_MAX_SIZE");
+        let other_key = Key::new(b"other").expect("Size less than KEY_MAX_SIZE");
+
+        let chunk = |seed| Bytes::from(test_value(MAX_FILE_CHUNK_SIZE, seed));
+        let tail = Bytes::from_static(b"tail");
+
+        let set = DatabaseOperation::Set(key.clone(), chunk(0));
+        let append_tail =
+            DatabaseOperation::Write(key.clone(), MAX_FILE_CHUNK_SIZE, tail.clone());
+
+        let other_key_between = vec![
+            set.clone(),
+            DatabaseOperation::Write(other_key.clone(), 0, tail.clone()),
+            append_tail.clone(),
+            DatabaseOperation::Set(other_key, chunk(1)),
+            DatabaseOperation::Write(key.clone(), MAX_FILE_CHUNK_SIZE + tail.len(), chunk(2)),
+        ];
+
+        let offset_gap = vec![
+            set.clone(),
+            DatabaseOperation::Write(key.clone(), MAX_FILE_CHUNK_SIZE + 1, tail.clone()),
+            append_tail.clone(),
+        ];
+
+        let overwrite_inside = vec![
+            set.clone(),
+            DatabaseOperation::Write(key.clone(), MAX_FILE_CHUNK_SIZE, chunk(1)),
+            DatabaseOperation::Write(key.clone(), 100, tail.clone()),
+            DatabaseOperation::Write(key.clone(), 2 * MAX_FILE_CHUNK_SIZE, tail.clone()),
+        ];
+
+        let second_set = vec![
+            set,
+            DatabaseOperation::Write(key.clone(), MAX_FILE_CHUNK_SIZE, chunk(1)),
+            DatabaseOperation::Set(key, chunk(2)),
+            append_tail,
+        ];
+
+        [other_key_between, offset_gap, overwrite_inside, second_set]
+            .map(|operations| check_batched::<KV>(handle, &repo, &operations))
+    });
+
+    kv_test!(test_database_rejected_write_keeps_pending_chunked_write, KV: BackgroundWriteableKeyValueStore, {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("Creating a Tokio runtime should succeed");
+        let handle = runtime.handle();
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut database = new_database::<KV>(handle, &repo);
+
+        let key = Key::new(b"large").expect("Size less than KEY_MAX_SIZE");
+        let value = test_value(MAX_FILE_CHUNK_SIZE + 4, 0);
+        let (chunk, tail) = value.split_at(MAX_FILE_CHUNK_SIZE);
+
+        database
+            .set(key.clone(), Bytes::copy_from_slice(chunk))
+            .expect("Setting should succeed");
+
+        assert!(matches!(
+            database.write(key.clone(), MAX_VALUE_SIZE, Bytes::from_static(&[1])),
+            Err(Error::InvalidArgument(InvalidArgumentError::ValueSizeTooLarge))
+        ));
+        assert!(matches!(
+            database.write(
+                key.clone(),
+                MAX_FILE_CHUNK_SIZE,
+                Bytes::from(vec![0; MAX_FILE_CHUNK_SIZE + 1])
+            ),
+            Err(Error::InvalidArgument(InvalidArgumentError::IoRequestTooLarge))
+        ));
+
+        database
+            .write(key.clone(), MAX_FILE_CHUNK_SIZE, Bytes::copy_from_slice(tail))
+            .expect("Appending should succeed");
+        assert_whole_value(database.inner(), &key, &value);
+
+        let mut expected = new_database::<KV>(handle, &repo);
+        for operation in chunked_operations(&key, &value) {
+            apply_database_step(&mut expected, &operation).expect("Applying should succeed");
+            expected.exists(&key).expect("Existence check should succeed");
+        }
+        assert_eq!(
+            database.hash().expect("Hashing should succeed"),
+            expected.hash().expect("Hashing should succeed")
+        );
+
+        database.into_trace()
+    });
+
+    /// Operations over a few keys, in which large values are written chunk by chunk.
+    fn batched_operations_strategy() -> impl Strategy<Value = Vec<DatabaseOperation>> {
+        let key =
+            || (0..3u8).prop_map(|index| Key::new(&[index]).expect("Size less than KEY_MAX_SIZE"));
+
+        // An empty tail leaves the value pending for whichever operation comes next.
+        let tail = prop_oneof![Just(0), 1..MAX_FILE_CHUNK_SIZE];
+        let chunked =
+            (key(), 0..4usize, tail, any::<u8>()).prop_map(|(key, chunks, tail, seed)| {
+                chunked_operations(&key, &test_value(chunks * MAX_FILE_CHUNK_SIZE + tail, seed))
+            });
+
+        let write = (
+            key(),
+            0..4 * MAX_FILE_CHUNK_SIZE,
+            0..=MAX_FILE_CHUNK_SIZE,
+            any::<u8>(),
+        )
+            .prop_map(|(key, offset, len, seed)| {
+                vec![DatabaseOperation::Write(
+                    key,
+                    offset,
+                    Bytes::from(test_value(len, seed)),
+                )]
+            });
+
+        let read = (key(), 0..4 * MAX_FILE_CHUNK_SIZE, 0..=MAX_FILE_CHUNK_SIZE)
+            .prop_map(|(key, offset, len)| vec![DatabaseOperation::Read(key, offset, len)]);
+
+        let step = prop_oneof![
+            8 => chunked,
+            3 => write,
+            2 => read,
+            2 => key().prop_map(|key| vec![DatabaseOperation::Delete(key)]),
+            1 => key().prop_map(|key| vec![DatabaseOperation::Exists(key)]),
+            1 => key().prop_map(|key| vec![DatabaseOperation::ValueLength(key)]),
+            1 => Just(vec![DatabaseOperation::Hash]),
+        ];
+
+        prop::collection::vec(step, 1..20).prop_map(|steps| steps.concat())
+    }
+
+    kv_test!(test_database_batched_writes, KV: BackgroundWriteableKeyValueStore,
+        setup_runtime |handle, repo| = {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .build()
+                .expect("Creating a Tokio runtime should succeed");
+            let handle = runtime.handle().clone();
+            let (_keepalive, repo) = KV::setup_repo();
+            (runtime, handle, _keepalive, repo)
+        },
+    [
+        operations in batched_operations_strategy(),
+    ], {
+        check_batched::<KV>(handle, repo, &operations)
     });
 
     kv_test!(test_verify_database_delete, KV: BackgroundWriteableKeyValueStore, {
