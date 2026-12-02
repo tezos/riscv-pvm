@@ -74,6 +74,8 @@
 //! - `ZIPF_EXPONENT`: draw the senders and recipients of transfers from a Zipf distribution of
 //!   this exponent over the accounts, rather than uniformly. Popular accounts are spread across the
 //!   key space, as each account's keys are derived from its rank.
+//! - `NODE_CACHE_MIB`: capacity in MiB of the block cache for Merkle node bodies in the run's
+//!   repository. Unset uses the default of [`RepositoryConfig`].
 //! - `JSON_OUT`: append the means of the timed parts and the throughput to this file, as one line
 //!   of JSON per run.
 //! - `PAGE_CACHE_DROPPED`: set by a caller that dropped the page cache before the run, so that
@@ -108,6 +110,7 @@
 //! [`Registry::commit`]: octez_riscv_durable_storage::registry::Registry::commit
 //! [`Registry::commit_async`]: octez_riscv_durable_storage::registry::Registry::commit_async
 //! [`Registry::commit_partial`]: octez_riscv_durable_storage::registry::Registry::commit_partial
+//! [`RepositoryConfig`]: octez_riscv_durable_storage::repo::RepositoryConfig
 
 mod erc20_trace;
 mod random;
@@ -133,6 +136,7 @@ use octez_riscv_durable_storage::database::DirectoryManager;
 use octez_riscv_durable_storage::gc_space::disk_usage;
 use octez_riscv_durable_storage::key::Key;
 use octez_riscv_durable_storage::registry::PendingCommit;
+use octez_riscv_durable_storage::repo::RepositoryConfig;
 use rand::prelude::*;
 use rand::rngs::SmallRng;
 use serde::Deserialize;
@@ -224,6 +228,8 @@ const RUN_FLAG: &str = "RUN_ETHERLINK_BENCH";
 const PREPOPULATED_DIR: &str = "prepopulated";
 const PREPOPULATED_MANIFEST: &str = "prepopulated.json";
 const RUN_DIR: &str = "run";
+
+const MIB: usize = 1 << 20;
 
 const ACCOUNT_INFO_SIZE: usize = 77;
 const BALANCE_SIZE: usize = 32;
@@ -325,6 +331,8 @@ struct Config {
     gc_keep_commits: usize,
     /// `None` to draw accounts uniformly.
     zipf_exponent: Option<f64>,
+    /// How the run's repository is opened.
+    repository: RepositoryConfig,
     shape: Shape,
 }
 
@@ -388,6 +396,10 @@ impl Config {
         eprintln!("  hash state roots         {}", self.hash_state_roots);
         eprintln!("  commit type              {}", self.commit_type);
         eprintln!("  GC                       {gc}");
+        eprintln!(
+            "  node cache               {} MiB",
+            self.repository.node_cache_capacity / MIB
+        );
     }
 
     /// Describe how accounts are drawn.
@@ -410,6 +422,11 @@ impl Config {
     }
 
     fn from_env() -> Self {
+        let mut repository = RepositoryConfig::default();
+        if std::env::var_os("NODE_CACHE_MIB").is_some() {
+            repository.node_cache_capacity = env_usize("NODE_CACHE_MIB", 0) * MIB;
+        }
+
         let config = Self {
             block_count: env_usize("BLOCK_COUNT", BLOCK_COUNT),
             warm_up_blocks: env_usize("WARM_UP_BLOCKS", WARM_UP_BLOCKS),
@@ -424,6 +441,7 @@ impl Config {
             gc_interval_blocks: env_usize("GC_INTERVAL_BLOCKS", GC_INTERVAL_BLOCKS),
             gc_keep_commits: env_usize("GC_KEEP_COMMITS", GC_KEEP_COMMITS),
             zipf_exponent: env_f64("ZIPF_EXPONENT"),
+            repository,
             shape: Shape {
                 eth_account_count: env_usize("ETH_ACCOUNT_COUNT", ETH_ACCOUNT_COUNT),
                 evm_world_state_keys_count: env_usize(
@@ -903,10 +921,11 @@ fn build_prepopulated(bench_dir: &Path, config: &Config, workload: &Workload) ->
 }
 
 /// Build the run's repository from the prepopulated one, and check its registry out.
-fn open_run(bench_dir: &BenchDir, manifest: &Manifest) -> (DirectoryManager, Reg) {
+fn open_run(bench_dir: &BenchDir, config: &Config, manifest: &Manifest) -> (DirectoryManager, Reg) {
     let run_dir = bench_dir.run();
     build_run_repo(&bench_dir.path.join(PREPOPULATED_DIR), &run_dir);
-    let repo = DirectoryManager::new(&run_dir).expect("Failed to create directory manager");
+    let repo = DirectoryManager::with_config(&run_dir, config.repository)
+        .expect("Failed to create directory manager");
     let registry = Reg::checkout(repo.clone(), manifest.commit_id)
         .expect("Checking out the prepopulated commit should succeed");
     (repo, registry)
@@ -1677,7 +1696,7 @@ fn main() {
     let workload = Workload::new(&mut rand::rng(), config.transactions_per_block);
     let run_dir = bench_dir.run();
     let mut manifest = prepopulated(&bench_dir.path, &config, &workload);
-    let (mut repo, mut registry) = open_run(&bench_dir, &manifest);
+    let (mut repo, mut registry) = open_run(&bench_dir, &config, &manifest);
     if !has_accounts(&registry, &config) {
         eprintln!(
             "Deleting the prepopulated repository at {}: it does not hold the accounts of the \
@@ -1688,7 +1707,7 @@ fn main() {
         drop(repo);
         remove_dir(&run_dir);
         manifest = build_prepopulated(&bench_dir.path, &config, &workload);
-        (repo, registry) = open_run(&bench_dir, &manifest);
+        (repo, registry) = open_run(&bench_dir, &config, &manifest);
         assert!(
             has_accounts(&registry, &config),
             "The prepopulated repository should hold the accounts of the transfers"
