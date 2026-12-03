@@ -72,6 +72,11 @@
 //!   key space, as each account's keys are derived from its rank.
 //! - `NODE_CACHE_MIB`: capacity in MiB of the block cache for Merkle node bodies in the run's
 //!   repository. Unset uses the default of [`RepositoryConfig`].
+//! - `ACCESS_STATS`: time every replayed access and print, at the end of the run, where the
+//!   critical part of storage access went: by database, access and key, split by whether the key
+//!   was read or written before, with the lookups that caches of the last keys touched would have
+//!   served, and the time of each phase and copy. The bookkeeping is itself inside the critical
+//!   part, so its total is somewhat inflated.
 //! - `ETH_ACCOUNT_COUNT`, `EVM_WORLD_STATE_KEYS_COUNT`, `TEZ_ACCOUNTS_KEYS_COUNT`,
 //!   `TEZ_WORLD_STATE_KEYS_COUNT`: prepopulation sizes.
 //! - `ETHERLINK_BENCH_DIR`: where the repositories live. Nothing else in it is touched. The run's
@@ -108,7 +113,9 @@ mod erc20_trace;
 mod random;
 mod registry_common;
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::hint::black_box;
 use std::path::Path;
@@ -950,6 +957,222 @@ struct Transfer {
     recipient: Account,
 }
 
+/// Capacities, in entries per database, of the simulated value caches.
+const SIMULATED_CACHE_ENTRIES: [usize; 4] = [1_000, 10_000, 100_000, 1_000_000];
+
+/// The names of the phases of the critical part of storage access.
+const PHASES: [&str; 5] = [
+    "setup",
+    "copies",
+    "transactions",
+    "block creation",
+    "clears",
+];
+
+/// A least-recently-used set of keys.
+#[derive(Default)]
+struct LruKeys {
+    stamps: HashMap<Key, u64>,
+    order: BTreeMap<u64, Key>,
+    clock: u64,
+}
+
+impl LruKeys {
+    /// Touch `key`, returning whether it was held, and evict down to `capacity`.
+    fn touch(&mut self, key: &Key, capacity: usize) -> bool {
+        self.clock += 1;
+        let held = match self.stamps.insert(key.clone(), self.clock) {
+            Some(stamp) => {
+                self.order.remove(&stamp);
+                true
+            }
+            None => false,
+        };
+        self.order.insert(self.clock, key.clone());
+        while self.stamps.len() > capacity {
+            let (_, evicted) = self
+                .order
+                .pop_first()
+                .expect("The order should hold every key");
+            self.stamps.remove(&evicted);
+        }
+        held
+    }
+}
+
+/// A count of accesses and the time they took.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    count: u64,
+    time: Duration,
+}
+
+impl Tally {
+    fn add(&mut self, elapsed: Duration) {
+        self.count += 1;
+        self.time += elapsed;
+    }
+}
+
+/// Where the critical part of storage access goes, and what a cache of values in front of each
+/// database would have served. Collected if `ACCESS_STATS` is set.
+#[derive(Default)]
+struct AccessStats {
+    enabled: bool,
+    /// Whether the current block is a measured one.
+    recording: bool,
+    blocks: u32,
+    /// Keys read or written in the current block, per database.
+    in_block: Vec<HashSet<Key>>,
+    /// Keys read or written in any block, per database.
+    ever: Vec<HashSet<Key>>,
+    /// Per database, the last keys read or written, for each of [`SIMULATED_CACHE_ENTRIES`].
+    lru: Vec<[LruKeys; 4]>,
+    /// By database, access, kind of key and when the key was last touched.
+    rows: BTreeMap<(usize, &'static str, &'static str, &'static str), Tally>,
+    /// Lookups of keys held, for each of [`SIMULATED_CACHE_ENTRIES`].
+    lru_hits: [Tally; 4],
+    /// The time of each of [`PHASES`].
+    phases: [Duration; 5],
+    /// The time of the copy of each of [`SAFE_ROOTS`].
+    copies: [Duration; 4],
+}
+
+impl AccessStats {
+    fn new() -> Self {
+        AccessStats {
+            enabled: env_bool("ACCESS_STATS", false),
+            in_block: vec![HashSet::new(); REGISTRY_SIZE],
+            ever: vec![HashSet::new(); REGISTRY_SIZE],
+            lru: (0..REGISTRY_SIZE).map(|_| Default::default()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn start_block(&mut self, measured: bool) {
+        self.recording = measured;
+        if measured {
+            self.blocks += 1;
+        }
+        for keys in &mut self.in_block {
+            keys.clear();
+        }
+    }
+
+    /// Record an access of `key` that took `elapsed`.
+    fn record(&mut self, step: &Step, key: &Key, elapsed: Duration) {
+        let database = step.database;
+        let (access, lookup) = match step.access {
+            Access::Read(_) => ("read", true),
+            Access::Exists => ("exists", true),
+            Access::ValueLength => ("length", true),
+            Access::Write(_) => ("write", false),
+            Access::Delete => ("delete", false),
+        };
+        let kind = match step.key {
+            KeyTemplate::Fixed(_) => "fixed",
+            KeyTemplate::SenderInfo => "sender info",
+            KeyTemplate::SenderBalance => "sender balance",
+            KeyTemplate::RecipientBalance => "recipient balance",
+            KeyTemplate::PerBlock { .. } => "per block",
+        };
+        let touched = if !self.in_block[database].insert(key.clone()) {
+            "this block"
+        } else if self.ever[database].contains(key) {
+            "earlier block"
+        } else {
+            "never"
+        };
+        self.ever[database].insert(key.clone());
+
+        for (index, capacity) in SIMULATED_CACHE_ENTRIES.into_iter().enumerate() {
+            let held = self.lru[database][index].touch(key, capacity);
+            if held && lookup && self.recording {
+                self.lru_hits[index].add(elapsed);
+            }
+        }
+
+        if self.recording {
+            let touched = if lookup { touched } else { "-" };
+            self.rows
+                .entry((database, access, kind, touched))
+                .or_default()
+                .add(elapsed);
+        }
+    }
+
+    fn print(&self) {
+        if !self.enabled || self.blocks == 0 {
+            return;
+        }
+        let blocks = f64::from(self.blocks);
+        let per_block = |tally: Tally| {
+            (
+                tally.count as f64 / blocks,
+                millis(tally.time) / blocks,
+                tally.time.as_secs_f64() * 1e6 / tally.count as f64,
+            )
+        };
+
+        eprintln!("Accesses per measured block:");
+        eprintln!(
+            "  {:<18} {:<7} {:<17} {:<13} {:>9} {:>10} {:>9}",
+            "database", "access", "key", "last touched", "count", "ms", "mean us"
+        );
+        let mut totals: BTreeMap<(&str, &str), Tally> = BTreeMap::new();
+        for (&(database, access, kind, touched), &tally) in &self.rows {
+            let (count, time, mean) = per_block(tally);
+            let name = DATABASE_NAMES[database];
+            eprintln!(
+                "  {name:<18} {access:<7} {kind:<17} {touched:<13} {count:>9.1} {time:>10.3} \
+                 {mean:>9.2}"
+            );
+
+            let class = match access {
+                "write" | "delete" => "modifications",
+                _ => "lookups",
+            };
+            let total = totals.entry((class, touched)).or_default();
+            total.count += tally.count;
+            total.time += tally.time;
+        }
+
+        eprintln!("Totals per measured block:");
+        for ((class, touched), tally) in totals {
+            let (count, time, mean) = per_block(tally);
+            eprintln!("  {class:<13} {touched:<13} {count:>9.1} {time:>10.3} ms {mean:>9.2} us");
+        }
+
+        eprintln!(
+            "Lookups per measured block of keys among the last read or written in their database:"
+        );
+        for (capacity, tally) in SIMULATED_CACHE_ENTRIES.into_iter().zip(self.lru_hits) {
+            let (count, time, _) = per_block(tally);
+            eprintln!("  last {capacity:>9} keys {count:>9.1} {time:>10.3} ms");
+        }
+
+        eprintln!("Phases of the critical part per measured block:");
+        for (name, time) in PHASES.into_iter().zip(self.phases) {
+            eprintln!("  {name:<27} {:>10.3} ms", millis(time) / blocks);
+        }
+        for (root, time) in SAFE_ROOTS.into_iter().zip(self.copies) {
+            let name = DATABASE_NAMES[root];
+            eprintln!("  copy of {name:<19} {:>10.3} ms", millis(time) / blocks);
+        }
+
+        let distinct: Vec<String> = self
+            .ever
+            .iter()
+            .zip(DATABASE_NAMES)
+            .map(|(keys, name)| format!("{name} {}", keys.len()))
+            .collect();
+        eprintln!(
+            "Distinct keys touched over the run: {}",
+            distinct.join(", ")
+        );
+    }
+}
+
 /// The chain of blocks being run.
 struct Chain<'a> {
     config: &'a Config,
@@ -985,6 +1208,7 @@ struct Chain<'a> {
     checkout_times: Vec<Duration>,
     /// The collections after the measured blocks.
     gc_times: Vec<GcTimes>,
+    access_stats: AccessStats,
 }
 
 /// The timed parts of a block.
@@ -1064,25 +1288,49 @@ impl Chain<'_> {
         };
 
         let workload = self.workload;
+        self.access_stats.start_block(measured);
         let start = Instant::now();
         self.replay(&workload.setup, None);
+        let after_setup = start.elapsed();
         // The kernel copies the safe roots at the end of the setup, where the trace has its copy.
-        for root in SAFE_ROOTS {
+        for (index, root) in SAFE_ROOTS.into_iter().enumerate() {
+            let copy_start = Instant::now();
             self.registry
                 .copy_database(root, backup(root))
                 .expect("Copying a safe root should succeed");
+            if measured {
+                self.access_stats.copies[index] += copy_start.elapsed();
+            }
         }
+        let after_copies = start.elapsed();
         for _ in 0..self.config.transactions_per_block {
             let transfer = self.accounts.draw_transfer(&mut self.rng);
             self.replay(&workload.transaction, Some(&transfer));
         }
+        let after_transactions = start.elapsed();
         self.replay(&workload.block_creation, None);
+        let after_block_creation = start.elapsed();
         for root in SAFE_ROOTS {
             self.registry
                 .clear_database(backup(root))
                 .expect("Clearing a backup should succeed");
         }
         let storage_access = start.elapsed();
+
+        if measured {
+            let ends = [
+                after_setup,
+                after_copies,
+                after_transactions,
+                after_block_creation,
+                storage_access,
+            ];
+            let mut last = Duration::ZERO;
+            for (phase, end) in self.access_stats.phases.iter_mut().zip(ends) {
+                *phase += end - last;
+                last = end;
+            }
+        }
 
         self.collect_finished();
 
@@ -1302,21 +1550,47 @@ impl Chain<'_> {
         }
     }
 
-    /// Print the read histograms of the Merkle store, if it collects statistics.
+    /// Print the histograms of the Merkle store and of the Ethereum accounts' values, for those
+    /// that collect statistics.
     fn print_rocksdb_histograms(&self) {
-        let Some(statistics) = self.repo.merkle_store().statistics() else {
-            return;
-        };
-        for name in [
-            "rocksdb.db.get.micros",
-            "rocksdb.read.block.get.micros",
-            "rocksdb.sst.read.micros",
-            "rocksdb.bytes.per.read",
-        ] {
-            if let Some(line) = statistics.lines().find(|line| line.starts_with(name)) {
-                eprintln!("  {line}");
+        let print = |title: &str, statistics: Option<String>, names: &[&str]| {
+            let Some(statistics) = statistics else {
+                return;
+            };
+            eprintln!("{title}:");
+            for name in names {
+                if let Some(line) = statistics.lines().find(|line| line.starts_with(name)) {
+                    eprintln!("  {line}");
+                }
             }
-        }
+        };
+
+        print(
+            "Merkle store",
+            self.repo.merkle_store().statistics(),
+            &[
+                "rocksdb.db.get.micros",
+                "rocksdb.read.block.get.micros",
+                "rocksdb.sst.read.micros",
+                "rocksdb.bytes.per.read",
+            ],
+        );
+        print(
+            &format!("Values of {}", DATABASE_NAMES[ETH_ACCOUNTS_DB]),
+            self.registry
+                .database(ETH_ACCOUNTS_DB)
+                .expect("The database index should be valid")
+                .value_statistics(),
+            &[
+                "rocksdb.db.get.micros",
+                "rocksdb.db.write.micros",
+                "rocksdb.read.block.get.micros",
+                "rocksdb.block.cache.data.hit",
+                "rocksdb.block.cache.data.miss",
+                "rocksdb.memtable.hit",
+                "rocksdb.memtable.miss",
+            ],
+        );
     }
 
     /// Print statistics of the timed parts of every measured block run so far.
@@ -1501,12 +1775,26 @@ impl Chain<'_> {
                 .registry
                 .database_mut(step.database)
                 .expect("The database index should be valid");
+            if !self.access_stats.enabled {
+                apply_operation(
+                    database,
+                    step.access.operation(key),
+                    &mut self.read_buffer,
+                    &self.workload.random_data,
+                );
+                continue;
+            }
+
+            let operation = step.access.operation(key.clone());
+            let start = Instant::now();
             apply_operation(
                 database,
-                step.access.operation(key),
+                operation,
                 &mut self.read_buffer,
                 &self.workload.random_data,
             );
+            let elapsed = start.elapsed();
+            self.access_stats.record(step, &key, elapsed);
         }
     }
 }
@@ -1688,6 +1976,7 @@ fn main() {
         last_cache: (0, 0),
         checkout_times: Vec::new(),
         gc_times: Vec::new(),
+        access_stats: AccessStats::new(),
     };
 
     chain.last_committed_size = chain.committed_size();
@@ -1707,5 +1996,6 @@ fn main() {
 
     chain.final_flush_wait = chain.resolve_pending();
     chain.print_summary();
+    chain.access_stats.print();
     chain.print_rocksdb_histograms();
 }
