@@ -11,11 +11,13 @@
 mod traced_database;
 pub(crate) mod value_ref;
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::OnceLock;
 
 use bytes::BufMut;
 use bytes::Bytes;
@@ -631,7 +633,7 @@ impl DatabaseMode for Normal {
         key: Key,
         data: Bytes,
     ) -> Result<(), Error> {
-        let (persistent, merkle, pending) = this.inner.parts_mut(&key)?;
+        let (persistent, merkle, pending, values) = this.inner.parts_mut(&key)?;
         apply_chunked_write(persistent, merkle, pending)?;
 
         // A full chunk is how a value too large for one `set` starts.
@@ -645,6 +647,9 @@ impl DatabaseMode for Normal {
         }
 
         persistent.set(&key, &data)?;
+        if let Some(values) = values {
+            values.insert(key.clone(), Some(data.clone()));
+        }
         merkle.set(key, data)?;
         Ok(())
     }
@@ -656,7 +661,7 @@ impl DatabaseMode for Normal {
         data: Bytes,
     ) -> Result<usize, Error> {
         let written = data.len();
-        let (persistent, merkle, pending) = this.inner.parts_mut(&key)?;
+        let (persistent, merkle, pending, _) = this.inner.parts_mut(&key)?;
 
         if let Some(chunked) = pending
             && chunked.key == key
@@ -685,10 +690,13 @@ impl DatabaseMode for Normal {
         // The pending chunked write is applied even if it is for this key: inserting and then
         // deleting a key can reshape the tree, and the root hash must match that of the other
         // modes.
-        let (persistent, merkle, pending) = this.inner.parts_mut(&key)?;
+        let (persistent, merkle, pending, values) = this.inner.parts_mut(&key)?;
         apply_chunked_write(persistent, merkle, pending)?;
 
         persistent.delete(key.as_ref())?;
+        if let Some(values) = values {
+            values.insert(key.clone(), None);
+        }
         merkle.delete(key)?;
         Ok(())
     }
@@ -765,6 +773,21 @@ struct Buffered<KV: ReadableKeyValueStore> {
 
     /// The key and value a chunked read is going through. Never of the key of `pending`.
     reading: Option<(Key, Bytes)>,
+
+    /// The values of the keys read or written, as they are in the store: `None` for a key it does
+    /// not hold. A key written at an offset or held in `pending` is left out.
+    ///
+    /// Experimental: `None` unless `OCTEZ_NDS_VALUE_CACHE` is set, and unbounded.
+    values: Option<ValueCache>,
+}
+
+/// See [`Buffered::values`]
+type ValueCache = HashMap<Key, Option<Bytes>>;
+
+/// Whether `OCTEZ_NDS_VALUE_CACHE` is set.
+fn value_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("OCTEZ_NDS_VALUE_CACHE").is_some())
 }
 
 /// Registry implementation for the [`Database`] mode
@@ -787,6 +810,7 @@ impl<KV: ReadableKeyValueStore> NormalImpl<KV> {
             buffered: Mutex::new(Buffered {
                 pending: None,
                 reading: None,
+                values: value_cache_enabled().then(ValueCache::new),
             }),
         }
     }
@@ -814,21 +838,45 @@ impl<KV: ReadableKeyValueStore> NormalImpl<KV> {
         self.apply_pending(&mut buffered)
     }
 
-    /// Look up the value of `key`, taking it from the chunked read if it is of that key.
+    /// Look up the value of `key`, taking it from the chunked read if it is of that key, or from
+    /// the cached values if they hold it.
     fn value(&self, key: &Key) -> Result<NormalValue<impl AsRef<[u8]>>, Error> {
-        let cached = {
+        let (cached, caching) = {
             let mut buffered = self.buffered()?;
             self.apply_pending(&mut buffered)?;
 
-            match &buffered.reading {
+            let cached = match &buffered.reading {
                 Some((cached, value)) if cached == key => Some(value.clone()),
-                _ => None,
-            }
+                _ => match buffered.values.as_ref().and_then(|values| values.get(key)) {
+                    Some(Some(value)) => Some(value.clone()),
+                    Some(None) => Err(InvalidArgumentError::KeyNotFound)?,
+                    None => None,
+                },
+            };
+            (cached, buffered.values.is_some())
         };
 
-        match cached {
+        if let Some(value) = cached {
+            return Ok(NormalValue::Cached(value));
+        }
+
+        let stored = self.persistent.get(key.as_ref());
+        if !caching {
+            return Ok(NormalValue::Stored(stored?));
+        }
+
+        let value = match stored {
+            Ok(value) => Some(Bytes::copy_from_slice(value.as_ref())),
+            Err(Error::InvalidArgument(InvalidArgumentError::KeyNotFound)) => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(values) = self.buffered()?.values.as_mut() {
+            values.insert(key.clone(), value.clone());
+        }
+
+        match value {
             Some(value) => Ok(NormalValue::Cached(value)),
-            None => Ok(NormalValue::Stored(self.persistent.get(key.as_ref())?)),
+            None => Err(InvalidArgumentError::KeyNotFound)?,
         }
     }
 
@@ -853,23 +901,41 @@ impl<KV: ReadableKeyValueStore> NormalImpl<KV> {
         Ok(read)
     }
 
-    /// Borrow the store, the Merkle representation and the pending chunked write, in order to
-    /// modify `key`. The value held by a chunked read of `key` is released.
+    /// Borrow the store, the Merkle representation, the pending chunked write and the cached
+    /// values, in order to modify `key`. The value held by a chunked read of `key` is released,
+    /// and so is its cached value.
     #[expect(clippy::type_complexity, reason = "Only destructured")]
     fn parts_mut(
         &mut self,
         key: &Key,
-    ) -> Result<(&KV, &KV::Merkle, &mut Option<PendingChunkedWrite<KV>>), OperationalError> {
-        let buffered = self
+    ) -> Result<
+        (
+            &KV,
+            &KV::Merkle,
+            &mut Option<PendingChunkedWrite<KV>>,
+            Option<&mut ValueCache>,
+        ),
+        OperationalError,
+    > {
+        let Buffered {
+            pending,
+            reading,
+            values,
+        } = self
             .buffered
             .get_mut()
             .map_err(|_| OperationalError::LockPoisoned)?;
 
-        if matches!(&buffered.reading, Some((cached, _)) if cached == key) {
-            buffered.reading = None;
+        if matches!(reading, Some((cached, _)) if cached == key) {
+            *reading = None;
         }
 
-        Ok((&self.persistent, &self.merkle, &mut buffered.pending))
+        let mut values = values.as_mut();
+        if let Some(values) = values.as_mut() {
+            values.remove(key);
+        }
+
+        Ok((&self.persistent, &self.merkle, pending, values))
     }
 }
 
