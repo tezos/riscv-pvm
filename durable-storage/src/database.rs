@@ -274,6 +274,15 @@ impl<KV: PersistentKeyValueStore> DatabaseCommit<KV> {
     }
 }
 
+#[cfg(rocksdb_test_utils)]
+impl Database<crate::persistence_layer::PersistenceLayer, Normal> {
+    /// The RocksDB statistics of this database's values. See
+    /// [`PersistenceLayer::statistics`](crate::persistence_layer::PersistenceLayer::statistics).
+    pub fn value_statistics(&self) -> Option<String> {
+        self.inner.persistent.statistics()
+    }
+}
+
 /// A database reading a commit in place, through a [`ReadOnlyKeyValueStore`].
 ///
 /// The mutating operations - [`Database::set`], [`Database::write`], [`Database::delete`] and

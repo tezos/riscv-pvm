@@ -485,6 +485,22 @@ struct LazyDb {
     instance: OnceCell<rocksdb::DB>,
     path: PathBuf,
     open_as: OpenAs,
+
+    /// The options a checkpoint was opened with, if `OCTEZ_NDS_VALUE_STATISTICS` made them collect
+    /// statistics.
+    #[cfg(rocksdb_test_utils)]
+    statistics: OnceCell<StatisticsOptions>,
+}
+
+/// Options kept for the statistics they collect.
+#[cfg(rocksdb_test_utils)]
+struct StatisticsOptions(rocksdb::Options);
+
+#[cfg(rocksdb_test_utils)]
+impl std::fmt::Debug for StatisticsOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StatisticsOptions")
+    }
 }
 
 impl LazyDb {
@@ -493,7 +509,19 @@ impl LazyDb {
             instance: OnceCell::new(),
             path,
             open_as,
+            #[cfg(rocksdb_test_utils)]
+            statistics: OnceCell::new(),
         }
+    }
+
+    /// Make `options` collect statistics and keep them, if `OCTEZ_NDS_VALUE_STATISTICS` is set.
+    #[cfg(rocksdb_test_utils)]
+    fn collect_statistics(&self, mut options: rocksdb::Options) -> rocksdb::Options {
+        if std::env::var_os("OCTEZ_NDS_VALUE_STATISTICS").is_some() {
+            options.enable_statistics();
+            let _ = self.statistics.set(StatisticsOptions(options.clone()));
+        }
+        options
     }
 
     /// The instance, opening it if this is the first access.
@@ -513,15 +541,21 @@ impl LazyDb {
                 Ok(db)
             }
 
-            OpenAs::Checkpoint => rocksdb::DB::open_cf_descriptors(
-                &rocksdb_checkpoint_options(),
-                &self.path,
-                [
-                    ColumnFamilyDescriptor::new(KV_CF, rocksdb_checkpoint_options()),
-                    ColumnFamilyDescriptor::new(BLOB_CF, rocksdb_checkpoint_options()),
-                ],
-            )
-            .map_err(|error| OperationalError::OpenRocksDbFailed { error }),
+            OpenAs::Checkpoint => {
+                let options = rocksdb_checkpoint_options();
+                #[cfg(rocksdb_test_utils)]
+                let options = self.collect_statistics(options);
+
+                rocksdb::DB::open_cf_descriptors(
+                    &options,
+                    &self.path,
+                    [
+                        ColumnFamilyDescriptor::new(KV_CF, rocksdb_checkpoint_options()),
+                        ColumnFamilyDescriptor::new(BLOB_CF, rocksdb_checkpoint_options()),
+                    ],
+                )
+                .map_err(|error| OperationalError::OpenRocksDbFailed { error })
+            }
         })
     }
 }
@@ -583,6 +617,13 @@ impl PersistenceLayer {
     /// The repository-wide store holding this database's Merkle node bodies.
     pub fn merkle_store(&self) -> &Arc<MerkleStore> {
         &self.merkle
+    }
+
+    /// The RocksDB statistics of the working database, if it was opened from a checkpoint with
+    /// `OCTEZ_NDS_VALUE_STATISTICS` set.
+    #[cfg(rocksdb_test_utils)]
+    pub fn statistics(&self) -> Option<String> {
+        self.db.statistics.get()?.0.get_statistics()
     }
 }
 
