@@ -71,6 +71,9 @@ const WRITTEN_CF: &str = "written";
 /// Bytes of the sequence number in a [`WRITTEN_CF`] key.
 const SEQ_BYTES: usize = size_of::<u64>();
 
+/// How many nodes the pending batch holds before it is written.
+const BATCH_NODES: usize = 4096;
+
 /// How recently a reverse edge was known to hold its child alive.
 ///
 /// The sequence number of the most recent root the child was proven reachable from. Collection
@@ -163,6 +166,23 @@ fn edge_key(child: &[u8], parent: &[u8]) -> [u8; 2 * Hash::DIGEST_SIZE] {
     key
 }
 
+/// Node records not yet handed to RocksDB.
+#[derive(Default)]
+struct PendingNodes {
+    batch: rocksdb::WriteBatch,
+
+    /// How many nodes `batch` holds.
+    nodes: usize,
+}
+
+impl std::fmt::Debug for PendingNodes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingNodes")
+            .field("nodes", &self.nodes)
+            .finish()
+    }
+}
+
 /// The block cache of the node bodies, with the capacity it was created at.
 struct NodeCache {
     cache: rocksdb::Cache,
@@ -240,6 +260,23 @@ pub struct MerkleStore {
     /// The edges and the write log are kept out of it, so that the scans of a collection do not
     /// evict nodes.
     node_cache: Option<NodeCache>,
+
+    /// Nodes stored by [`MerkleStore::store_node`] and not yet written.
+    ///
+    /// One batch for every database of the repository, so that a commit writing it also writes the
+    /// nodes it skipped because another commit had recorded them as stored. Locked for the length
+    /// of a write, so that no one finds the batch empty while records taken from it are still on
+    /// their way to RocksDB.
+    pending: Mutex<PendingNodes>,
+
+    /// Fail the next write of the pending batch.
+    #[cfg(test)]
+    fail_next_write: std::sync::atomic::AtomicBool,
+
+    /// Lose the pending batch once this many more nodes are stored, as when another thread's write
+    /// of it fails. Zero for never.
+    #[cfg(test)]
+    lose_batch_after: std::sync::atomic::AtomicUsize,
 
     /// The options the store was opened with, kept for the statistics they collect.
     #[cfg(rocksdb_test_utils)]
@@ -363,37 +400,131 @@ impl MerkleStore {
             })
     }
 
-    /// Store `data` as the node body under `key`, recording an edge to it from each of `children`.
+    /// Store `data` as the node body under `key`, with an edge to it from each of `children`, as
+    /// written by the commit at `seq`.
     ///
-    /// One batch rather than a put apiece. RocksDB applies a batch in a single go, and these
-    /// records are one node's: a body written without the edges into it would leave its children
-    /// looking, from below, as though nothing referred to them.
-    pub fn set_node(
+    /// The records go to the pending batch, which is written once it holds [`BATCH_NODES`] nodes
+    /// and by [`MerkleStore::flush_nodes`]. A node's records are written together, so its body is
+    /// never on disk without the edges into its children or the entry a sweep lists it by.
+    ///
+    /// Until then [`MerkleStore::get`] does not see the node. A commit writes the batch before it
+    /// returns.
+    pub fn store_node(
         &self,
         key: &[u8],
         data: &[u8],
         children: impl IntoIterator<Item = Hash>,
+        seq: Seq,
     ) -> Result<(), OperationalError> {
         self.writeable()?;
 
-        let mut batch = rocksdb::WriteBatch::default();
-        batch.put(key, data);
+        let mut pending = self.lock_pending()?;
+        pending.batch.put(key, data);
 
         for child in children {
-            batch.put_cf(
+            pending.batch.put_cf(
                 self.refs_cf(),
                 edge_key(child.as_ref(), key),
                 Stamp::UNKNOWN.encode(),
             );
         }
 
-        self.db
-            .write(batch)
-            .map_err(|error| OperationalError::PutFailed {
-                column: "merkle".to_owned(),
-                key: key.to_owned(),
+        pending
+            .batch
+            .put_cf(self.written_cf(), written_key(seq, key), []);
+        pending.nodes += 1;
+
+        #[cfg(test)]
+        if self
+            .lose_batch_after
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |nodes| nodes.checked_sub(1),
+            )
+            .is_ok_and(|nodes| nodes == 1)
+        {
+            self.lose_pending(&mut pending);
+            return Ok(());
+        }
+
+        if pending.nodes >= BATCH_NODES {
+            self.write_pending(&mut pending)?;
+        }
+
+        Ok(())
+    }
+
+    /// Write the nodes stored by [`MerkleStore::store_node`] so far.
+    ///
+    /// Written, not synced: [`MerkleStore::sync`] puts them beyond reach of a crash.
+    pub fn flush_nodes(&self) -> Result<(), OperationalError> {
+        let mut pending = self.lock_pending()?;
+        self.write_pending(&mut pending)
+    }
+
+    /// Make the next write of the pending batch fail.
+    #[cfg(test)]
+    pub(crate) fn fail_next_write(&self) {
+        self.fail_next_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Lose the pending batch once `nodes` more nodes are stored, as when another thread's write of
+    /// it fails.
+    #[cfg(test)]
+    pub(crate) fn lose_batch_after(&self, nodes: usize) {
+        self.lose_batch_after
+            .store(nodes, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn lock_pending(&self) -> Result<std::sync::MutexGuard<'_, PendingNodes>, OperationalError> {
+        self.pending
+            .lock()
+            .map_err(|_| OperationalError::LockPoisoned)
+    }
+
+    /// Write the pending batch, leaving it empty whether or not the write succeeds.
+    fn write_pending(&self, pending: &mut PendingNodes) -> Result<(), OperationalError> {
+        if pending.nodes == 0 {
+            return Ok(());
+        }
+
+        #[cfg(test)]
+        if self
+            .fail_next_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.lose_pending(pending);
+            return Err(OperationalError::PutFailed {
+                column: MERKLE_CF.to_owned(),
+                key: Vec::new(),
+                error: injected_error(),
+            });
+        }
+
+        let batch = std::mem::take(&mut pending.batch);
+        pending.nodes = 0;
+
+        self.db.write(batch).map_err(|error| {
+            self.lose_pending(pending);
+            OperationalError::PutFailed {
+                column: MERKLE_CF.to_owned(),
+                key: Vec::new(),
                 error,
-            })
+            }
+        })
+    }
+
+    /// Drop the pending batch after a failed write.
+    ///
+    /// The nodes in it may be recorded as stored here, by the commit that stored them and by any
+    /// that skipped them since. The store therefore takes a new identity, as after a collection:
+    /// later commits write those nodes again, and a commit in progress sees the change and fails.
+    fn lose_pending(&self, pending: &mut PendingNodes) {
+        *pending = PendingNodes::default();
+        self.store_id
+            .store(StoreId::next().raw(), std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Remove the node body stored under `key`.
@@ -457,7 +588,7 @@ impl MerkleStore {
 
     /// Delete the node body under `key`, the edges to `children`, and every edge into it.
     ///
-    /// One batch rather than a delete apiece, the way [`MerkleStore::set_node`] writes them:
+    /// One batch rather than a delete apiece, the way [`MerkleStore::store_node`] writes them:
     /// removing a node is one node's worth of records, and each one written on its own is a
     /// journal append of its own. Reports how many edges into the node were removed.
     pub fn delete_node(&self, key: &[u8], children: &[Hash]) -> Result<usize, OperationalError> {
@@ -987,8 +1118,12 @@ impl MerkleStore {
     /// indexed by live here, and nothing about taking that checkpoint puts them on disk. Committing
     /// therefore syncs the write-ahead log first, so a commit never refers to a node that a crash
     /// could take with it.
+    ///
+    /// Writes the pending batch first, so the nodes that commits have recorded as stored are
+    /// covered.
     pub fn sync(&self) -> Result<(), OperationalError> {
         self.writeable()?;
+        self.flush_nodes()?;
 
         self.db
             .flush_wal(true)
@@ -1091,6 +1226,11 @@ pub fn open_shared(
             cache: node_cache,
             capacity: config.node_cache_capacity,
         }),
+        pending: Mutex::default(),
+        #[cfg(test)]
+        fail_next_write: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(test)]
+        lose_batch_after: std::sync::atomic::AtomicUsize::new(0),
         #[cfg(rocksdb_test_utils)]
         options: Some(OpenOptions(options)),
     });
@@ -1157,9 +1297,26 @@ pub fn open_read_only(path: &Path) -> Result<Arc<MerkleStore>, OperationalError>
         path: path.to_path_buf(),
         store_id: std::sync::atomic::AtomicU64::new(StoreId::next().raw()),
         node_cache: None,
+        pending: Mutex::default(),
+        #[cfg(test)]
+        fail_next_write: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(test)]
+        lose_batch_after: std::sync::atomic::AtomicUsize::new(0),
         #[cfg(rocksdb_test_utils)]
         options: None,
     }))
+}
+
+/// A RocksDB error, for a write made to fail in tests.
+#[cfg(test)]
+fn injected_error() -> rocksdb::Error {
+    let absent = tempfile::tempdir()
+        .expect("creating a temporary directory should succeed")
+        .path()
+        .join("absent");
+
+    rocksdb::DB::open(&rocksdb::Options::default(), absent)
+        .expect_err("opening an absent store without creating it should fail")
 }
 
 /// The store already open at `key`, if there is one.
@@ -1357,6 +1514,114 @@ mod tests {
         [byte; Hash::DIGEST_SIZE]
     }
 
+    // A stored node is written with its body, the edges into its children and its `written`
+    // entry, and is not seen until it is written.
+    #[test]
+    fn a_stored_node_has_its_edges_and_its_written_entry() {
+        let tmp = TestableTmpdir::new();
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
+
+        let children = [Hash::from(digest(2)), Hash::from(digest(3))];
+        store
+            .store_node(&digest(1), b"body", children, Seq::from_raw(5))
+            .expect("storing should succeed");
+
+        assert!(store.get(&digest(1)).is_err(), "a pending node is not seen");
+
+        store.flush_nodes().expect("writing should succeed");
+
+        assert_eq!(
+            store
+                .get(&digest(1))
+                .expect("the node should be there")
+                .as_ref(),
+            b"body"
+        );
+        for child in children {
+            assert_eq!(
+                store
+                    .parents_of(child.as_ref())
+                    .expect("reading should succeed"),
+                [(digest(1).to_vec(), Stamp::UNKNOWN)]
+            );
+        }
+        assert_eq!(
+            store
+                .candidates_below(Seq::from_raw(6), 10, None)
+                .expect("listing should succeed"),
+            [(Seq::from_raw(5), digest(1).to_vec())]
+        );
+    }
+
+    // Syncing writes the pending nodes, so a publish that follows it covers them.
+    #[test]
+    fn syncing_writes_the_pending_nodes() {
+        let tmp = TestableTmpdir::new();
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
+
+        store
+            .store_node(&digest(1), b"body", [], Seq::from_raw(0))
+            .expect("storing should succeed");
+        store.sync().expect("syncing should succeed");
+
+        assert!(store.get(&digest(1)).is_ok());
+    }
+
+    // A full batch is written without waiting for a flush.
+    #[test]
+    fn a_full_batch_is_written() {
+        let tmp = TestableTmpdir::new();
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
+
+        for index in 0..BATCH_NODES {
+            let mut key = [0u8; Hash::DIGEST_SIZE];
+            key[..size_of::<usize>()].copy_from_slice(&index.to_le_bytes());
+            store
+                .store_node(&key, b"body", [], Seq::from_raw(0))
+                .expect("storing should succeed");
+        }
+
+        assert!(store.get(&[0u8; Hash::DIGEST_SIZE]).is_ok());
+    }
+
+    // A batch that fails to write is dropped, and the store takes a new identity so that the nodes
+    // recorded as stored in it are written again.
+    #[test]
+    fn a_failed_batch_is_dropped_and_replaces_the_identity() {
+        let tmp = TestableTmpdir::new();
+        let store = open_shared(&tmp.path().join("merkle"), RepositoryConfig::default())
+            .expect("opening should succeed");
+        let identity = store.store_id();
+
+        store
+            .store_node(&digest(1), b"body", [], Seq::from_raw(0))
+            .expect("storing should succeed");
+        store.fail_next_write();
+
+        assert!(matches!(
+            store.flush_nodes(),
+            Err(OperationalError::PutFailed { .. })
+        ));
+        assert_ne!(store.store_id(), identity);
+
+        store
+            .flush_nodes()
+            .expect("nothing should be left to write");
+        assert!(
+            store.get(&digest(1)).is_err(),
+            "the batch should be dropped"
+        );
+
+        store
+            .store_node(&digest(1), b"body", [], Seq::from_raw(0))
+            .expect("storing again should succeed");
+        store.flush_nodes().expect("writing should succeed");
+        assert!(store.get(&digest(1)).is_ok());
+    }
+
     // Every parent recorded against a child is found, and only that child's.
     #[test]
     fn finds_the_parents_of_a_child() {
@@ -1437,8 +1702,9 @@ mod tests {
 
         let children = [Hash::from(digest(2)), Hash::from(digest(3))];
         store
-            .set_node(&digest(1), b"body", children)
+            .store_node(&digest(1), b"body", children, Seq::from_raw(0))
             .expect("storing should succeed");
+        store.flush_nodes().expect("writing should succeed");
         store
             .set_edge(&digest(1), &digest(10))
             .expect("setting the parent edge should succeed");

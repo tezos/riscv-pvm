@@ -605,7 +605,20 @@ impl<KV> NormalImpl<KV> {
     where
         KV: PersistentKeyValueStore,
     {
-        self.tree.store(self.persistence.as_ref(), options)?;
+        let store_id = self.persistence.store_id();
+
+        // The nodes are written whether or not storing them succeeded, so that none is pending once
+        // a commit returns.
+        let stored = self.tree.store(self.persistence.as_ref(), options);
+        let written = self.persistence.node_flush();
+        stored?;
+        written?;
+
+        // A store that changed identity meanwhile may have lost nodes this commit wrote or skipped.
+        if self.persistence.store_id() != store_id {
+            return Err(OperationalError::NodesLost);
+        }
+
         Ok(CommitId::from(self.hash()))
     }
 }
@@ -2204,6 +2217,50 @@ mod tests {
         let root_hash = merkle_layer.hash();
         assert_eq!(*commit_id.as_hash(), root_hash);
     });
+
+    // A batch lost while a commit is storing its nodes may have held some of them, so the commit
+    // fails, and the next one writes every node again.
+    #[cfg(rocksdb)]
+    #[test]
+    fn test_commit_fails_when_a_batch_is_lost_meanwhile() {
+        use crate::errors::OperationalError;
+        use crate::persistence_layer::PersistenceLayer;
+        use crate::storage::StoreOptions;
+        use crate::storage::TestKeyValueStoreSetup;
+
+        let (_keepalive, repo) = PersistenceLayer::setup_repo();
+        let mut merkle_layer = new_merkle_layer::<PersistenceLayer>(&repo);
+        let keys = (0..16u8).map(|key| Key::new(&[key]).expect("Size less than KEY_MAX_SIZE"));
+
+        for key in keys.clone() {
+            merkle_layer
+                .set(&key, b"value")
+                .expect("Set operation should succeed");
+        }
+
+        let options = StoreOptions::default().with_node_data();
+        repo.merkle_store().lose_batch_after(3);
+
+        assert!(matches!(
+            merkle_layer.commit(&options),
+            Err(OperationalError::NodesLost)
+        ));
+
+        let commit_id = merkle_layer
+            .commit(&options)
+            .expect("Committing again should succeed");
+        let checked_out = MerkleLayer::checkout(merkle_layer.inner.persistence.clone(), commit_id)
+            .expect("Lazy checkout should succeed");
+
+        for key in keys {
+            assert!(
+                checked_out
+                    .get(&key)
+                    .expect("Every node should be in the store")
+                    .is_some()
+            );
+        }
+    }
 
     kv_test!(test_prove_delete, KV, {
         let key = Key::new(&[1]).expect("Size less than KEY_MAX_SIZE");

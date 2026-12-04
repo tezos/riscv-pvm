@@ -1932,6 +1932,51 @@ pub(super) mod tests {
         checked_out.databases[1].assert_database_value(&key, b"alpha");
     });
 
+    /// The keys of every node in `repo`'s Merkle store.
+    #[cfg(rocksdb)]
+    fn stored_nodes(repo: &crate::repo::DirectoryManager) -> std::collections::HashSet<Vec<u8>> {
+        let mut nodes = std::collections::HashSet::new();
+        repo.merkle_store()
+            .for_each_node(|key, _| {
+                nodes.insert(key.to_vec());
+            })
+            .expect("listing should succeed");
+        nodes
+    }
+
+    // A commit whose nodes fail to be written is followed by one that writes every node again,
+    // rather than skipping those the failed commit recorded as stored.
+    #[cfg(rocksdb)]
+    #[test]
+    fn test_commit_after_a_lost_batch_writes_every_node_again() {
+        use crate::persistence_layer::PersistenceLayer;
+        use crate::storage::TestKeyValueStoreSetup;
+
+        let populate = |registry: &mut Registry<PersistenceLayer, Normal>| {
+            for key in 0..64 {
+                populate_database_with_key_value::<PersistenceLayer>(registry, 0, &[key], b"alpha");
+            }
+        };
+
+        let (_expected_keepalive, expected_repo) = PersistenceLayer::setup_repo();
+        let mut expected = setup_size_2_registry::<PersistenceLayer>(expected_repo.clone());
+        populate(&mut expected);
+        let expected_root = expected.commit().expect("Commit should succeed");
+
+        let (_keepalive, repo) = PersistenceLayer::setup_repo();
+        let mut registry = setup_size_2_registry::<PersistenceLayer>(repo.clone());
+        populate(&mut registry);
+
+        repo.merkle_store().fail_next_write();
+        assert!(registry.commit().is_err());
+        assert!(stored_nodes(&repo).is_empty());
+
+        let root = registry.commit().expect("Commit should succeed");
+
+        assert_eq!(root, expected_root);
+        assert_eq!(stored_nodes(&repo), stored_nodes(&expected_repo));
+    }
+
     // Not `kv_test!`s: the in-memory backend copies a commit into memory either way, so it has no
     // read-only store.
     #[cfg(rocksdb)]
