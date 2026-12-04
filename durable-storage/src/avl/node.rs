@@ -1001,17 +1001,16 @@ where
 
         // The edges go down with the body, so that what refers to a node is known from the node's
         // own side and its liveness can be decided without traversing every root. An empty tree is
-        // never stored, so there is nothing to point at.
+        // never stored, so there is nothing to point at. The node is listed under the commit being
+        // made, so that a collection dropping that commit finds it without having to consider
+        // every other one in the store.
         let empty = Tree::<Hash>::empty_hash();
-        store.node_set(
+        store.node_store(
             tree_hash,
             bytes,
             children.into_iter().filter(|child| *child != empty),
+            options.commit_seq(),
         )?;
-
-        // Listed under the commit being made, so that a collection dropping that commit finds this
-        // node without having to consider every other one in the store.
-        store.node_written_at(options.commit_seq(), tree_hash)?;
 
         // Are we in charge of writing the value data to the KV store?
         if options.node_data() {

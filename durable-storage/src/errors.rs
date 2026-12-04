@@ -147,6 +147,14 @@ pub enum OperationalError {
     )]
     NodeCollected { root: Hash },
 
+    /// The Merkle store changed identity while a commit was storing its nodes.
+    ///
+    /// Either a write of pending nodes failed, possibly one made by another commit, or a collection
+    /// removed nodes. Either way the commit may refer to nodes that are not in the store. Committing
+    /// again writes every node the commit holds.
+    #[error("The Merkle store changed while this commit was storing its nodes")]
+    NodesLost,
+
     /// A working state was committed on top of a root a collection has since dropped.
     ///
     /// A commit skips what it holds as already stored, which is only sound while the root it came

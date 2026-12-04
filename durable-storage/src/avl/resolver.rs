@@ -1445,25 +1445,22 @@ mod tests {
             })
         }
 
-        fn node_set(
+        fn node_store(
             &self,
             key: impl AsRef<[u8]>,
             data: impl AsRef<[u8]>,
             children: impl IntoIterator<Item = Hash>,
+            seq: crate::journal::Seq,
         ) -> Result<(), OperationalError> {
-            self.inner.node_set(key, data, children)
+            self.inner.node_store(key, data, children, seq)
+        }
+
+        fn node_flush(&self) -> Result<(), OperationalError> {
+            self.inner.node_flush()
         }
 
         fn node_delete(&self, key: impl AsRef<[u8]>) -> Result<(), OperationalError> {
             self.inner.node_delete(key)
-        }
-
-        fn node_written_at(
-            &self,
-            seq: crate::journal::Seq,
-            key: impl AsRef<[u8]>,
-        ) -> Result<(), OperationalError> {
-            self.inner.node_written_at(seq, key)
         }
 
         fn blob_set(
