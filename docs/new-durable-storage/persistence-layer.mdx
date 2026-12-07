@@ -39,6 +39,9 @@ A `blob` column family also exists, but the NDS itself does not use it.
 
 A working database is temporary: dropping its `PersistenceLayer` destroys it.
 Only commits outlive it.
+Writes to it therefore skip the write-ahead log.
+Nothing reopens a working database after a crash, and commits, clones and checkouts are checkpoints, which flush the memtable first.
+Closing a working database does not flush it.
 
 The instance is tuned for how the NDS uses it; see [RocksDB configuration](#rocksdb-configuration).
 
@@ -128,6 +131,7 @@ On top of that base, each kind of instance adds what it needs:
 |---|---|
 | A new working database | Created if missing, but fails if the directory already holds a database, so one is never overwritten. Adds the `offset_write` merge operator used by `write` |
 | A working database opened from a checkpoint | Adds the merge operator |
+| Either kind of working database | Sets `avoid_flush_during_shutdown`, as its writes are not logged and it is closed only to be destroyed |
 | The `blob` column family | Created with each new working database, without the merge operator |
 | The Merkle store's `default`, `refs` and `written` column families | Created if missing, since the store outlives any one run. No merge operator, as nodes are always written whole |
 | The Merkle store's `meta` column family | RocksDB's defaults, untuned, as it holds only a handful of keys |
