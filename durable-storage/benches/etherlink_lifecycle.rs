@@ -57,6 +57,8 @@
 //! - `ZIPF_EXPONENT`: draw the senders and recipients of transfers from a Zipf distribution of
 //!   this exponent over the accounts, rather than uniformly. Popular accounts are spread across the
 //!   key space, as each account's keys are derived from its rank.
+//! - `JSON_OUT`: append the means of the timed parts and the throughput to this file, as one line
+//!   of JSON per run.
 //! - `ETH_ACCOUNT_COUNT`, `EVM_WORLD_STATE_KEYS_COUNT`, `TEZ_ACCOUNTS_KEYS_COUNT`,
 //!   `TEZ_WORLD_STATE_KEYS_COUNT`: prepopulation sizes.
 //! - `ETHERLINK_BENCH_DIR`: where the repositories live. Nothing else in it is touched. The run's
@@ -72,10 +74,10 @@
 //!     --keep-prepopulated-context
 //! ```
 //!
-//! A kept repository is reused on its prepopulation sizes alone. Should the derivation of the
-//! accounts change in the meantime, the replay fails on the first account it does not find, and
-//! the kept repository must be deleted. The trace itself reads keys it has deleted, so a missing
-//! fixed key is tolerated, as the kernel does.
+//! A kept repository is reused if it was built with the same prepopulation sizes and holds the
+//! accounts the benchmark derives; otherwise it is deleted and built again. A change to the storage
+//! format is not detected, so the kept repository must then be deleted. The trace itself reads keys
+//! it has deleted, so a missing fixed key is tolerated, as the kernel does.
 //!
 //! Hard-linked files share the operating system's page cache, so a run reusing the prepopulated
 //! repository reads what earlier runs left cached. Storage access and hashing, which load nodes
@@ -92,6 +94,7 @@ mod registry_common;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::hint::black_box;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -386,6 +389,30 @@ impl Account {
             balance: key(&format!("/{TRACE_ERC20}/storage/{}", hex::encode(slot))),
         }
     }
+}
+
+/// The means over the measured blocks of a run, as written to `JSON_OUT`.
+#[derive(Serialize)]
+struct Summary {
+    transactions_per_block: usize,
+    zipf_exponent: Option<f64>,
+    blocks: usize,
+    storage_access_critical_ms: f64,
+    storage_access_catch_up_ms: f64,
+    hashing_ms: f64,
+    /// `None` if no measured block commits.
+    commit_ms: Option<f64>,
+    end_of_block_ms: f64,
+    block_ms: f64,
+    transactions_per_second: f64,
+}
+
+/// The mean of `samples` in milliseconds, if there are any.
+fn mean_millis(samples: impl Iterator<Item = Duration>) -> Option<f64> {
+    let (count, total) = samples.fold((0u32, Duration::ZERO), |(count, total), sample| {
+        (count + 1, total + sample)
+    });
+    (count > 0).then(|| millis(total / count))
 }
 
 fn print_stats(name: &str, samples: impl Iterator<Item = Duration>) {
@@ -735,6 +762,14 @@ fn prepopulated(bench_dir: &Path, config: &Config, workload: &Workload) -> Manif
         );
     }
 
+    build_prepopulated(bench_dir, config, workload)
+}
+
+/// Build the prepopulated repository in `bench_dir`, replacing any that is there.
+fn build_prepopulated(bench_dir: &Path, config: &Config, workload: &Workload) -> Manifest {
+    let manifest_path = bench_dir.join(PREPOPULATED_MANIFEST);
+    let repo_dir = bench_dir.join(PREPOPULATED_DIR);
+
     // The manifest goes first, so that an interruption leaves no manifest naming a partial repository.
     remove_file(&manifest_path);
     remove_dir(&repo_dir);
@@ -746,6 +781,16 @@ fn prepopulated(bench_dir: &Path, config: &Config, workload: &Workload) -> Manif
     serde_json::to_writer_pretty(file, &manifest).expect("Writing the manifest should succeed");
 
     manifest
+}
+
+/// Build the run's repository from the prepopulated one, and check its registry out.
+fn open_run(bench_dir: &BenchDir, manifest: &Manifest) -> (DirectoryManager, Reg) {
+    let run_dir = bench_dir.run();
+    build_run_repo(&bench_dir.path.join(PREPOPULATED_DIR), &run_dir);
+    let repo = DirectoryManager::new(&run_dir).expect("Failed to create directory manager");
+    let registry = Reg::checkout(repo.clone(), manifest.commit_id)
+        .expect("Checking out the prepopulated commit should succeed");
+    (repo, registry)
 }
 
 /// Build the run's repository at `run_dir` from the prepopulated one at `prepopulated_dir`.
@@ -1103,6 +1148,39 @@ impl Chain<'_> {
             .expect("There is always at least one commit")
     }
 
+    /// Append the means of the timed parts of the measured blocks to the file at `path`.
+    fn write_summary(&self, path: &Path) {
+        let mean = |part: fn(&BlockTimes) -> Duration| {
+            mean_millis(self.times.iter().map(part)).unwrap_or_default()
+        };
+        let blocks: Duration = self.times.iter().map(BlockTimes::block).sum();
+        if blocks.is_zero() {
+            return;
+        }
+
+        let transactions = self.times.len() * self.config.transactions_per_block;
+        let summary = Summary {
+            transactions_per_block: self.config.transactions_per_block,
+            zipf_exponent: self.config.zipf_exponent,
+            blocks: self.times.len(),
+            storage_access_critical_ms: mean(|times| times.storage_access),
+            storage_access_catch_up_ms: mean(|times| times.merkle_catch_up),
+            hashing_ms: mean(|times| times.hashing),
+            commit_ms: mean_millis(self.times.iter().filter_map(|times| times.commit)),
+            end_of_block_ms: mean(BlockTimes::end),
+            block_ms: mean(BlockTimes::block),
+            transactions_per_second: transactions as f64 / blocks.as_secs_f64(),
+        };
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap_or_else(|e| panic!("Failed to open {}: {e}", path.display()));
+        serde_json::to_writer(&mut file, &summary).expect("Writing the summary should succeed");
+        writeln!(file).expect("Writing the summary should succeed");
+    }
+
     /// Bytes `dir` occupies on disk, counting hard-linked files once.
     fn disk_usage(&self, dir: &Path) -> u64 {
         disk_usage(dir)
@@ -1201,31 +1279,26 @@ impl Chain<'_> {
     }
 }
 
-/// Fail if the prepopulated accounts are not where the transfers look for them.
+/// Whether the prepopulated accounts are where the transfers look for them.
 ///
 /// A kept repository is reused on its shape alone, so this catches a change to [`Account::new`]
 /// (such as a `rand` bump changing `SmallRng`'s output) that would otherwise make every transfer
 /// access accounts that are not there, and silently measure a different workload.
-fn check_accounts(registry: &Reg, config: &Config, bench_dir: &Path) {
+fn has_accounts(registry: &Reg, config: &Config) -> bool {
     let database = registry
         .database(ETH_ACCOUNTS_DB)
         .expect("The database index should be valid");
-    for index in [0, config.shape.eth_account_count - 1] {
-        let account = Account::new(index);
-        let found = database
-            .exists(&account.info)
-            .expect("The existence check should succeed")
-            && database
-                .exists(&account.balance)
-                .expect("The existence check should succeed");
-        assert!(
-            found,
-            "Account {index} is not in {}. The prepopulated repository is probably stale: delete \
-             it from {} and run again.",
-            DATABASE_NAMES[ETH_ACCOUNTS_DB],
-            bench_dir.display(),
-        );
-    }
+    [0, config.shape.eth_account_count - 1]
+        .into_iter()
+        .all(|index| {
+            let account = Account::new(index);
+            database
+                .exists(&account.info)
+                .expect("The existence check should succeed")
+                && database
+                    .exists(&account.balance)
+                    .expect("The existence check should succeed")
+        })
 }
 
 /// The directory holding the benchmark's repositories.
@@ -1335,22 +1408,34 @@ fn main() {
     );
 
     let workload = Workload::new(&mut rand::rng(), config.transactions_per_block);
-    let manifest = prepopulated(&bench_dir.path, &config, &workload);
+    let run_dir = bench_dir.run();
+    let mut manifest = prepopulated(&bench_dir.path, &config, &workload);
+    let (mut repo, mut registry) = open_run(&bench_dir, &manifest);
+    if !has_accounts(&registry, &config) {
+        eprintln!(
+            "Deleting the prepopulated repository at {}: it does not hold the accounts of the \
+             transfers.",
+            bench_dir.path.join(PREPOPULATED_DIR).display()
+        );
+        drop(registry);
+        drop(repo);
+        remove_dir(&run_dir);
+        manifest = build_prepopulated(&bench_dir.path, &config, &workload);
+        (repo, registry) = open_run(&bench_dir, &manifest);
+        assert!(
+            has_accounts(&registry, &config),
+            "The prepopulated repository should hold the accounts of the transfers"
+        );
+    }
     for (name, count) in DATABASE_NAMES.iter().zip(&manifest.key_counts) {
         eprintln!("Populated {name} with {count} keys.");
     }
 
-    let run_dir = bench_dir.run();
-    build_run_repo(&bench_dir.path.join(PREPOPULATED_DIR), &run_dir);
-    let repo = DirectoryManager::new(&run_dir).expect("Failed to create directory manager");
-    let mut registry = Reg::checkout(repo.clone(), manifest.commit_id)
-        .expect("Checking out the prepopulated commit should succeed");
     for size in DATABASE_COUNT + 1..=REGISTRY_SIZE {
         registry
             .resize_tick(size)
             .expect("Adding the backups should succeed");
     }
-    check_accounts(&registry, &config, &bench_dir.path);
 
     let mut chain = Chain {
         config: &config,
@@ -1386,4 +1471,7 @@ fn main() {
     }
 
     chain.print_summary();
+    if let Some(path) = std::env::var_os("JSON_OUT") {
+        chain.write_summary(Path::new(&path));
+    }
 }
