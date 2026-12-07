@@ -269,6 +269,39 @@ where
             .collect()
     }
 
+    /// Run `stage` on every database, each on a thread of its own, and collect the results in
+    /// index order.
+    ///
+    /// A checkpoint touches only its own database, and is mostly hard links and syncs.
+    fn stage_databases<T: Send>(
+        &self,
+        stage: impl Fn(&Database<KV, Normal>, &KV::Repo) -> Result<T, OperationalError> + Sync,
+    ) -> Result<Vec<T>, OperationalError> {
+        let stage = &stage;
+
+        std::thread::scope(|scope| {
+            let mut databases = self.databases.iter();
+            let first = databases.next();
+
+            let rest: Vec<_> = databases
+                .map(|database| {
+                    let repo = self.inner.repo.clone();
+                    scope.spawn(move || stage(database, &repo))
+                })
+                .collect();
+
+            first
+                .map(|database| stage(database, &self.inner.repo))
+                .into_iter()
+                .chain(rest.into_iter().map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                }))
+                .collect()
+        })
+    }
+
     /// Commit the registry state and return its commit ID.
     ///
     /// The registry state commit ID is computed as the Merkle root of the commit IDs
@@ -319,11 +352,8 @@ where
         let pending = self.inner.repo.pending_commits();
         let started = pending.load(Ordering::Acquire);
 
-        let database_commits = self
-            .databases
-            .iter()
-            .map(|database| database.start_commit(&self.inner.repo, started))
-            .collect::<Result<Vec<_>, _>>()?;
+        let database_commits =
+            self.stage_databases(|database, repo| database.start_commit(repo, started))?;
 
         let repo = self.inner.repo.clone();
         let shared_base = self.inner.base.0.clone();
@@ -400,11 +430,7 @@ where
             .lock()
             .map_err(|_| OperationalError::LockPoisoned)?;
 
-        let staged = self
-            .databases
-            .iter()
-            .map(|database| database.stage_partial_commit(&self.inner.repo))
-            .collect::<Result<Vec<_>, _>>()?;
+        let staged = self.stage_databases(|database, repo| database.stage_partial_commit(repo))?;
 
         let repo = self.inner.repo.clone();
         let shared_base = self.inner.base.0.clone();
