@@ -306,6 +306,11 @@ impl LazyNodeId {
             cache: OnceLock::new(),
         }
     }
+
+    /// The node, if it is loaded.
+    pub(crate) fn loaded(&self) -> Option<&Node<LazyTreeId, LazyDataId, Normal>> {
+        self.0.inner.get().map(Arc::as_ref)
+    }
 }
 
 impl From<Node<LazyTreeId, LazyDataId, Normal>> for LazyNodeId {
@@ -535,6 +540,14 @@ impl LazyTreeId {
         ProveTreeId {
             tree: self.clone(),
             inner: OnceLock::new(),
+        }
+    }
+
+    /// The tree, if its hash is not known without folding it.
+    pub(crate) fn unhashed(&self) -> Option<&Tree<LazyNodeId>> {
+        match self.0.hash {
+            Some(_) => None,
+            None => self.0.inner.get(),
         }
     }
 }

@@ -8,6 +8,7 @@ use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 use bincode::Decode;
@@ -34,6 +35,7 @@ use super::key::NodeKey;
 use super::key::NodeKeyMode;
 use super::resolver::DataResolver;
 use super::resolver::LazyDataId;
+use super::resolver::LazyNodeId;
 use super::resolver::LazyTreeId;
 use super::resolver::ProveNode;
 use super::resolver::TreeResolver;
@@ -189,9 +191,100 @@ impl Node<LazyTreeId, LazyDataId, Normal> {
     /// Resolve the data field on a lazy node.
     pub(crate) fn resolve_data(
         &self,
-        resolver: &impl AvlResolver<super::resolver::LazyNodeId, LazyDataId, LazyTreeId, Normal>,
+        resolver: &impl AvlResolver<LazyNodeId, LazyDataId, LazyTreeId, Normal>,
     ) -> Result<&Bytes<Normal>, OperationalError> {
         resolver.resolve_bytes(&self.data, self.key.as_ref())
+    }
+
+    /// Hash the nodes of this subtree that have no cached hash, on several threads.
+    ///
+    /// Where both children need hashing, one is hashed on a thread taken from `threads`, at most
+    /// `fan_out` times on any path. What is left is folded on the calling thread.
+    fn hash_in_parallel(&self, fan_out: usize, threads: &HashThreads) {
+        if self.hash.get().is_some() {
+            return;
+        }
+
+        if fan_out > 0 {
+            match (unhashed_root(&self.left), unhashed_root(&self.right)) {
+                (Some(left), Some(right)) => {
+                    if let Some(thread) = threads.take() {
+                        std::thread::scope(|scope| {
+                            scope.spawn(move || {
+                                let _thread = thread;
+                                left.hash_in_parallel(fan_out - 1, threads);
+                            });
+                            right.hash_in_parallel(fan_out - 1, threads);
+                        });
+                    }
+                }
+                (Some(child), None) | (None, Some(child)) => {
+                    child.hash_in_parallel(fan_out, threads);
+                }
+                (None, None) => {}
+            }
+        }
+
+        self.hash();
+    }
+}
+
+/// The root of `tree`, if it has no cached hash.
+///
+/// Only a loaded node can lack one, so finding it reads nothing from the store.
+fn unhashed_root(tree: &LazyTreeId) -> Option<&Node<LazyTreeId, LazyDataId, Normal>> {
+    tree.unhashed()?
+        .root()?
+        .loaded()
+        .filter(|node| node.hash.get().is_none())
+}
+
+/// Fill the hash caches of the nodes of `tree` that lack one, on several threads.
+///
+/// The caches hold what folding `tree` would compute, so its hash is unchanged. See
+/// [`Node::hash_in_parallel`] for `fan_out` and `threads`.
+pub(crate) fn hash_in_parallel(tree: &Tree<LazyNodeId>, fan_out: usize, threads: &HashThreads) {
+    if let Some(node) = tree.root().and_then(LazyNodeId::loaded) {
+        node.hash_in_parallel(fan_out, threads);
+    }
+}
+
+/// The threads [`hash_in_parallel`] may run at once besides its callers', for every tree hashed
+/// against the same budget.
+#[derive(Debug)]
+pub(crate) struct HashThreads(AtomicUsize);
+
+impl HashThreads {
+    /// A budget of `threads` threads.
+    pub(crate) const fn new(threads: usize) -> Self {
+        Self(AtomicUsize::new(threads))
+    }
+
+    /// Take a thread out of the budget until the result is dropped, if one is left.
+    fn take(&self) -> Option<HashThread<'_>> {
+        self.0
+            .fetch_update(
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+                |threads| threads.checked_sub(1),
+            )
+            .ok()
+            .map(|_| HashThread(self))
+    }
+
+    /// The threads left in the budget.
+    #[cfg(test)]
+    pub(crate) fn left(&self) -> usize {
+        self.0.load(AtomicOrdering::Relaxed)
+    }
+}
+
+/// A thread taken out of a [`HashThreads`] budget.
+struct HashThread<'budget>(&'budget HashThreads);
+
+impl Drop for HashThread<'_> {
+    fn drop(&mut self) {
+        self.0.0.fetch_add(1, AtomicOrdering::Relaxed);
     }
 }
 

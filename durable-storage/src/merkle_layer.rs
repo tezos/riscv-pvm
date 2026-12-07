@@ -25,6 +25,9 @@
 use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use octez_riscv_data::codec;
 use octez_riscv_data::components::bytes::Bytes;
@@ -51,6 +54,8 @@ use octez_riscv_data::mode::utils::not_found;
 use octez_riscv_data::serialisation::serialise;
 use perfect_derive::perfect_derive;
 
+use crate::avl::node;
+use crate::avl::node::HashThreads;
 use crate::avl::resolver::CachedOnlyResolver;
 use crate::avl::resolver::LazyNodeId;
 use crate::avl::resolver::LazyResolver;
@@ -101,6 +106,7 @@ impl<KV> MerkleLayer<KV, Normal> {
                 tree,
                 persistence,
                 resolver,
+                commands: AtomicUsize::new(0),
             },
         }
     }
@@ -527,11 +533,50 @@ impl<KV> Modal for MerkleLayerTemplate<KV> {
     type Verify = VerifyImpl;
 }
 
+/// How a [`NormalImpl`] hashes the nodes of its tree on several threads.
+struct ParallelHashing {
+    /// Times the hashing of a subtree may be split between two threads on any path of the tree.
+    fan_out: usize,
+
+    /// The threads every layer of the process shares.
+    threads: HashThreads,
+}
+
+impl ParallelHashing {
+    /// Fewer commands than this since the last hash are not worth the threads.
+    const MIN_COMMANDS: usize = 64;
+
+    /// The largest fan-out, which is 64 threads.
+    const MAX_FAN_OUT: usize = 6;
+
+    /// Read from `OCTEZ_NDS_HASH_FAN_OUT`. The default of 3 is at most 8 threads. Zero hashes on the
+    /// calling thread only.
+    fn configured() -> &'static Self {
+        static CONFIGURED: OnceLock<ParallelHashing> = OnceLock::new();
+
+        CONFIGURED.get_or_init(|| {
+            let fan_out = std::env::var("OCTEZ_NDS_HASH_FAN_OUT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(3)
+                .min(Self::MAX_FAN_OUT);
+
+            ParallelHashing {
+                fan_out,
+                threads: HashThreads::new((1 << fan_out) - 1),
+            }
+        })
+    }
+}
+
 #[derive(Debug)]
 struct NormalImpl<KV> {
     tree: Tree<LazyNodeId>,
     persistence: Arc<KV>,
     resolver: LazyResolver<KV>,
+
+    /// Commands applied since the tree was last hashed.
+    commands: AtomicUsize,
 }
 
 impl<KV> NormalImpl<KV> {
@@ -541,6 +586,7 @@ impl<KV> NormalImpl<KV> {
             tree: Tree::default(),
             persistence: persistence.clone(),
             resolver: LazyResolver::new(persistence),
+            commands: AtomicUsize::new(0),
         }
     }
 
@@ -550,12 +596,25 @@ impl<KV> NormalImpl<KV> {
             tree: self.tree.clone(),
             persistence: persistence.clone(),
             resolver: LazyResolver::new(persistence),
+            commands: AtomicUsize::new(self.commands.load(Ordering::Relaxed)),
         }
     }
 
     /// Returns the root hash, potentially re-hashing uncached nodes.
     fn hash(&self) -> Hash {
+        self.hash_in_parallel();
         Hash::from_foldable(&self.tree)
+    }
+
+    /// Hash the uncached nodes on several threads, if enough commands were applied since the last
+    /// hash to be worth it.
+    fn hash_in_parallel(&self) {
+        let hashing = ParallelHashing::configured();
+        let commands = self.commands.swap(0, Ordering::Relaxed);
+
+        if hashing.fan_out > 0 && commands >= ParallelHashing::MIN_COMMANDS {
+            node::hash_in_parallel(&self.tree, hashing.fan_out, &hashing.threads);
+        }
     }
 
     /// Delete the data associated with a given [Key].
@@ -563,6 +622,7 @@ impl<KV> NormalImpl<KV> {
     where
         KV: ReadableKeyValueStore,
     {
+        *self.commands.get_mut() += 1;
         self.tree.delete(key, &mut self.resolver)?;
         Ok(())
     }
@@ -572,6 +632,7 @@ impl<KV> NormalImpl<KV> {
     where
         KV: ReadableKeyValueStore,
     {
+        *self.commands.get_mut() += 1;
         self.tree.set(key, data, &mut self.resolver)?;
         Ok(())
     }
@@ -581,6 +642,7 @@ impl<KV> NormalImpl<KV> {
     where
         KV: ReadableKeyValueStore,
     {
+        *self.commands.get_mut() += 1;
         self.tree.write(key, offset, data, &mut self.resolver)?;
         Ok(())
     }
@@ -597,6 +659,7 @@ impl<KV> NormalImpl<KV> {
             tree,
             persistence,
             resolver,
+            commands: AtomicUsize::new(0),
         })
     }
 
@@ -606,6 +669,9 @@ impl<KV> NormalImpl<KV> {
         KV: PersistentKeyValueStore,
     {
         let store_id = self.persistence.store_id();
+
+        // Storing a node needs its hash.
+        self.hash_in_parallel();
 
         // The nodes are written whether or not storing them succeeded, so that none is pending once
         // a commit returns.
@@ -2141,6 +2207,75 @@ mod tests {
                 (Some(_), None) => panic!("Expected an existing key in lazy-loaded tree: {key:?}"),
                 (None, Some(_)) => panic!("Expected a missing key in lazy-loaded tree: {key:?}"),
             }
+        }
+    });
+
+    // Hashing on several threads only fills the caches the fold reads, so the root hash is the
+    // same with and without it. Checking out between rounds leaves nodes that are not loaded.
+    kv_test!(test_hash_in_parallel_keeps_the_root_hash, KV: PersistentKeyValueStore,
+        setup |repo| = { KV::setup_repo() },
+    [
+        rounds in prop::collection::vec(
+            (1usize..200usize).prop_flat_map(generated_operations_strategy),
+            1..4,
+        ),
+        fan_out in 0usize..4,
+        budget in 0usize..8,
+    ], {
+        use std::collections::BTreeMap;
+
+        use octez_riscv_data::hash::Hash;
+
+        use crate::avl::node;
+        use crate::avl::node::HashThreads;
+
+        let persistence: Arc<KV> = KV::new(repo)
+            .expect("Creating a persistence layer should succeed")
+            .into();
+        let threads = HashThreads::new(budget);
+
+        let mut parallel = MerkleLayer::new(persistence.clone());
+        let mut sequential = new_merkle_layer::<KV>(repo);
+        let mut lengths: BTreeMap<Key, usize> = BTreeMap::new();
+
+        for operations in rounds {
+            for operation in operations {
+                let operation = match operation {
+                    GeneratedOperation::Set(bytes, value) => {
+                        let key = Key::new(&bytes).expect("Size less than KEY_MAX_SIZE");
+                        lengths.insert(key.clone(), value.len());
+                        Operation::Set(key, value)
+                    }
+                    GeneratedOperation::Write(bytes, value, offset_hint) => {
+                        let key = Key::new(&bytes).expect("Size less than KEY_MAX_SIZE");
+                        let length = lengths.entry(key.clone()).or_default();
+                        let offset = offset_hint as usize % (*length + 1);
+                        *length = (*length).max(offset + value.len());
+                        Operation::Write(key, offset, value)
+                    }
+                    GeneratedOperation::Delete(bytes) => {
+                        let key = Key::new(&bytes).expect("Size less than KEY_MAX_SIZE");
+                        lengths.remove(&key);
+                        Operation::Delete(key)
+                    }
+                };
+
+                apply_operation(&mut parallel, &operation);
+                apply_operation(&mut sequential, &operation);
+            }
+
+            node::hash_in_parallel(parallel.tree(), fan_out, &threads);
+            prop_assert_eq!(threads.left(), budget);
+
+            let hash = Hash::from_foldable(sequential.tree());
+            prop_assert_eq!(Hash::from_foldable(parallel.tree()), hash);
+
+            let options = crate::storage::StoreOptions::default().with_node_data();
+            let commit_id = parallel.commit(&options).expect("Commit should succeed");
+            prop_assert_eq!(commit_id.as_hash(), &hash);
+
+            parallel = MerkleLayer::checkout(persistence.clone(), commit_id)
+                .expect("Lazy checkout should succeed");
         }
     });
 
