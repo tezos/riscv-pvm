@@ -21,6 +21,23 @@ REFERENCE_SHAPE ?= 4x1m
 # stdout captures the table on its own.
 MARKDOWN ?=
 
+# Where the Etherlink lifecycle benchmark appends its summaries for `bench-metrics` to read.
+ETHERLINK_SAMPLES ?= etherlink-samples.jsonl
+
+# Where the Etherlink lifecycle benchmark keeps its prepopulated repository, reused from one run
+# to the next. The reference machine runs in a fresh checkout, so it builds its own every time.
+ETHERLINK_CONTEXT_DIR ?= bench-context
+
+# Drops the operating system's page cache, so that no run reads what an earlier one left cached.
+ifeq ($(shell uname),Darwin)
+DROP_PAGE_CACHE ?= sync && sudo purge
+else
+DROP_PAGE_CACHE ?= sync && echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+endif
+
+ETHERLINK_BENCH = RUN_ETHERLINK_BENCH=1 ETHERLINK_BENCH_DIR=$(ETHERLINK_CONTEXT_DIR) \
+	cargo bench --features rocksdb --bench etherlink_lifecycle -- --keep-prepopulated-context
+
 all: check test
 
 check:
@@ -97,9 +114,28 @@ space-metrics-long: build-gc-space
 		--sample-every 1 --json-out $(SPACE_SAMPLES) --collect
 	@cargo run -p bench-metrics -- --shape long $(MARKDOWN) space $(SPACE_SAMPLES)
 
+# Block timings and throughput of the Etherlink lifecycle benchmark, for blocks of 1,000 and 10,000
+# transfers between accounts drawn uniformly (Zipf exponent 0) and skewed (0.7). Intended to be
+# driven by scripts/ci-etherlink-lifecycle-bench.sh on the reference machine: timings measured
+# anywhere else are noise.
+#
+# The first run measures no blocks. It builds the prepopulated repository if it is not there yet,
+# so that building it happens before the page cache is dropped rather than within a measured run.
+etherlink-lifecycle-metrics:
+	@rm -f $(ETHERLINK_SAMPLES)
+	@BLOCK_COUNT=0 WARM_UP_BLOCKS=0 $(ETHERLINK_BENCH)
+	@for transactions in 1000 10000; do \
+		for zipf in 0 0.7; do \
+			$(DROP_PAGE_CACHE) || exit 1; \
+			PAGE_CACHE_DROPPED=1 TRANSACTIONS_PER_BLOCK=$$transactions ZIPF_EXPONENT=$$zipf \
+				JSON_OUT=$(ETHERLINK_SAMPLES) $(ETHERLINK_BENCH) || exit 1; \
+		done; \
+	done
+	@cargo run -p bench-metrics -- $(MARKDOWN) etherlink-lifecycle $(ETHERLINK_SAMPLES)
+
 run-registry-long-test-stable:
 	@cargo run --release --features rocksdb,unstable-test-utils \
 		--bin long_test -- registry test --max-minutes 10 --keep-epochs 1 \
 		--keep-stable-size --fail-on-warning
 
-.PHONY: all check test run-database-long-test reset-database-regressions reset-registry-regressions reset-regressions build-long-test run-registry-long-test run-registry-long-test-stable build-gc-space space-metrics space-metrics-reference space-metrics-long
+.PHONY: all check test run-database-long-test reset-database-regressions reset-registry-regressions reset-regressions build-long-test run-registry-long-test run-registry-long-test-stable build-gc-space space-metrics space-metrics-reference space-metrics-long etherlink-lifecycle-metrics
