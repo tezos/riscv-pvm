@@ -1,13 +1,9 @@
 name: Benchmark
 
 on:
+  # Opt-in on PRs: add the 'benchmark-trigger-jstz' label
   pull_request:
-    types:
-      - opened
-      - reopened
-      - synchronize
-      - ready_for_review
-      - labeled
+    types: [labeled]
 
   push:
     branches: [main]
@@ -25,7 +21,7 @@ jobs:
   benchmark:
     name: Benchmark
     runs-on: ubuntu-latest
-    if: (github.event_name == 'pull_request' && (github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'benchmark-trigger'))) || github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' || github.event.label.name == 'benchmark-trigger-jstz'
 
     permissions:
       pull-requests: write
@@ -69,6 +65,7 @@ jobs:
           comment-tag: bench-result
 
       - name: Remove PR labels
+        if: always() && github.event_name == 'pull_request'
         uses: actions-ecosystem/action-remove-labels@v1.3.0
         with:
-          labels: benchmark-trigger
+          labels: benchmark-trigger-jstz
