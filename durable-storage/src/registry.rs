@@ -123,6 +123,33 @@ fn partial_checkpoint_id(id: &CommitId, index: usize) -> CommitId {
     CommitId::from(Hash::hash_bytes(&bytes))
 }
 
+/// Run `task` on every item and collect the results in order.
+///
+/// The first item runs on the calling thread and each other one on a thread of its own.
+fn in_parallel<I: Send, T: Send, E: Send>(
+    items: impl IntoIterator<Item = I>,
+    task: impl Fn(I) -> Result<T, E> + Sync,
+) -> Result<Vec<T>, E> {
+    let task = &task;
+
+    std::thread::scope(|scope| {
+        let mut items = items.into_iter();
+        let first = items.next();
+
+        let rest: Vec<_> = items.map(|item| scope.spawn(move || task(item))).collect();
+
+        first
+            .map(task)
+            .into_iter()
+            .chain(rest.into_iter().map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }))
+            .collect()
+    })
+}
+
 /// Registry that owns a set of databases and the repository used to manage
 /// registry state.
 pub struct Registry<KV: ReadableKeyValueStore, M: Mode> {
@@ -255,6 +282,10 @@ where
         Self::from_restored_databases(repo, runtime, databases, commit_id)
     }
 
+    /// Check out the databases committed under `database_hashes`, in manifest order.
+    ///
+    /// Each checkout opens its own commit directory and checkpoints it into its own working
+    /// directory.
     fn checkout_databases(
         runtime: &LazyRuntime,
         repo: &KV::Repo,
@@ -262,44 +293,29 @@ where
     ) -> Result<Vec<Database<KV, Normal>>, Error> {
         let handle = runtime.handle()?;
 
-        // TODO RV-946: Investigate parallelising the checkouts of individual databases.
-        database_hashes
-            .iter()
-            .map(|&db_hash| Database::checkout(handle, repo, db_hash))
-            .collect()
+        in_parallel(
+            database_hashes
+                .iter()
+                .map(|&db_hash| (db_hash, repo.clone())),
+            |(db_hash, repo)| Database::checkout(handle, &repo, db_hash),
+        )
     }
 
-    /// Run `stage` on every database, each on a thread of its own, and collect the results in
-    /// index order.
+    /// Run `stage` on every database and collect the results in index order.
     ///
     /// A checkpoint touches only its own database, and is mostly hard links and syncs.
     fn stage_databases<T: Send>(
         &self,
         stage: impl Fn(&Database<KV, Normal>, &KV::Repo) -> Result<T, OperationalError> + Sync,
     ) -> Result<Vec<T>, OperationalError> {
-        let stage = &stage;
+        let repo = &self.inner.repo;
 
-        std::thread::scope(|scope| {
-            let mut databases = self.databases.iter();
-            let first = databases.next();
-
-            let rest: Vec<_> = databases
-                .map(|database| {
-                    let repo = self.inner.repo.clone();
-                    scope.spawn(move || stage(database, &repo))
-                })
-                .collect();
-
-            first
-                .map(|database| stage(database, &self.inner.repo))
-                .into_iter()
-                .chain(rest.into_iter().map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                }))
-                .collect()
-        })
+        in_parallel(
+            self.databases
+                .iter()
+                .map(|database| (database, repo.clone())),
+            |(database, repo)| stage(database, &repo),
+        )
     }
 
     /// Commit the registry state and return its commit ID.
@@ -1769,6 +1785,53 @@ pub(super) mod tests {
         assert_eq!(
             CommitId::from(Hash::from_foldable(&checked_out)),
             root_commit
+        );
+    });
+
+    // Databases with equal contents share a commit directory, which their checkouts then read at
+    // the same time.
+    kv_test!(test_registry_checkout_of_databases_sharing_a_commit, KV: BackgroundPersistentKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_registry::<KV>(repo.clone());
+        for size in 1..=6 {
+            registry
+                .resize_tick(size)
+                .expect("Growing the registry should succeed.");
+        }
+
+        // Databases 1 and 4 stay empty.
+        for index in [0, 3, 5] {
+            populate_database_with_key_value::<KV>(&mut registry, index, &[1], b"shared");
+        }
+        populate_database_with_key_value::<KV>(&mut registry, 2, &[2], b"distinct");
+
+        let key_shared = Key::new(&[1]).expect("Size less than KEY_MAX_SIZE");
+        let key_distinct = Key::new(&[2]).expect("Size less than KEY_MAX_SIZE");
+
+        let root_commit = registry.commit().expect("Commit should succeed");
+        let mut checked_out = Registry::<KV, Normal>::checkout(repo, root_commit)
+            .expect("Checkout should succeed");
+
+        assert_eq!(checked_out.len(), 6);
+        assert_eq!(
+            CommitId::from(Hash::from_foldable(&checked_out)),
+            root_commit
+        );
+        for index in [0, 3, 5] {
+            checked_out.databases[index].assert_database_value(&key_shared, b"shared");
+        }
+        checked_out.databases[2].assert_database_value(&key_distinct, b"distinct");
+
+        // The working copies are independent.
+        populate_database_with_key_value::<KV>(&mut checked_out, 0, &[1], b"changed");
+        populate_database_with_key_value::<KV>(&mut checked_out, 1, &[1], b"added");
+        checked_out.databases[0].assert_database_value(&key_shared, b"changed");
+        checked_out.databases[1].assert_database_value(&key_shared, b"added");
+        checked_out.databases[3].assert_database_value(&key_shared, b"shared");
+        checked_out.databases[5].assert_database_value(&key_shared, b"shared");
+        assert_eq!(
+            checked_out.databases[4].hash().expect("Hashing should succeed"),
+            registry.databases[4].hash().expect("Hashing should succeed"),
         );
     });
 
@@ -3350,5 +3413,46 @@ mod rocksdb_tests {
             Registry::<TestKeyValueStore, Normal>::checkout(repo, root_commit),
             Err(Error::Operational(OperationalError::CommitNotFound))
         ));
+    }
+
+    #[test]
+    fn test_registry_checkout_missing_database_commit_among_several_fails() {
+        let (_keepalive, repo) = setup_repo();
+        let mut registry = setup_registry::<TestKeyValueStore>(repo.clone());
+        for size in 1..=4 {
+            registry
+                .resize_tick(size)
+                .expect("Growing the registry should succeed.");
+        }
+
+        for index in 0..4 {
+            populate_database_with_key_value::<TestKeyValueStore>(
+                &mut registry,
+                index,
+                &[1],
+                &[index as u8],
+            );
+        }
+
+        let root_commit = registry.commit().expect("Commit should succeed");
+        let database_commits =
+            super::database_commits(&repo, &root_commit).expect("Manifest should be readable");
+        std::fs::remove_dir_all(repo.database_commit_dir(&database_commits[2]))
+            .expect("Database commit should be removable");
+
+        assert!(matches!(
+            Registry::<TestKeyValueStore, Normal>::checkout(repo.clone(), root_commit),
+            Err(Error::Operational(OperationalError::CommitNotFound))
+        ));
+
+        // The databases that were checked out left nothing behind.
+        let working = std::fs::read_dir(repo.temp_database_dir().unwrap().path().parent().unwrap())
+            .expect("Temporary directory should be readable")
+            .count();
+        assert_eq!(
+            working,
+            4 + 1,
+            "only the registry's own databases and the probe remain"
+        );
     }
 }
