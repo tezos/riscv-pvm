@@ -59,6 +59,8 @@
 //!   key space, as each account's keys are derived from its rank.
 //! - `JSON_OUT`: append the means of the timed parts and the throughput to this file, as one line
 //!   of JSON per run.
+//! - `PAGE_CACHE_DROPPED`: set by a caller that dropped the page cache before the run, so that
+//!   reusing the prepopulated repository does not warn of a warm cache.
 //! - `ETH_ACCOUNT_COUNT`, `EVM_WORLD_STATE_KEYS_COUNT`, `TEZ_ACCOUNTS_KEYS_COUNT`,
 //!   `TEZ_WORLD_STATE_KEYS_COUNT`: prepopulation sizes.
 //! - `ETHERLINK_BENCH_DIR`: where the repositories live. Nothing else in it is touched. The run's
@@ -737,11 +739,13 @@ fn prepopulated(bench_dir: &Path, config: &Config, workload: &Workload) -> Manif
                 "Reusing the prepopulated repository at {}.",
                 repo_dir.display()
             );
-            eprintln!(
-                "Warning: earlier runs may have left it in the page cache, which speeds up storage \
-                 access and hashing. Discard a first run, or drop the page cache, before \
-                 comparing runs."
-            );
+            if !env_bool("PAGE_CACHE_DROPPED", false) {
+                eprintln!(
+                    "Warning: earlier runs may have left it in the page cache, which speeds up \
+                     storage access and hashing. Discard a first run, or drop the page cache, \
+                     before comparing runs."
+                );
+            }
             return manifest;
         }
         Some(manifest) if manifest.shape != shape => Some(format!(
