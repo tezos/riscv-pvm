@@ -51,6 +51,12 @@ use crate::storage::WriteableKeyValueStore;
 static EMPTY_TREE_HASH: LazyLock<Hash> =
     LazyLock::new(|| Hash::from_foldable(&Tree::<LazyNodeId>::default()));
 
+/// The hashes of the flag a [`Tree`] folds first, for an empty tree and for one with a root.
+static PRESENT_FLAG_HASHES: LazyLock<[Hash; 2]> = LazyLock::new(|| {
+    [false, true]
+        .map(|present| Hash::hash_encodable(present).expect("Hashing a bool should never fail"))
+});
+
 /// A key-value store tree with left and right nodes that supports traversal and value retrieval.
 #[perfect_derive(Clone, Default, Debug)]
 #[derive(derive_more::From)]
@@ -406,7 +412,7 @@ impl<NodeId: Foldable<HashFold>> Foldable<HashFold> for Tree<NodeId> {
         let mut node = builder.into_node_fold();
 
         let present = self.0.is_some();
-        node.add(&Hash::hash_encodable(present).expect("Hashing a bool should never fail"));
+        node.add(&PRESENT_FLAG_HASHES[usize::from(present)]);
 
         if let Some(inner) = self.0.as_ref() {
             node.add(inner);
@@ -952,6 +958,27 @@ mod tests {
                 .try_into()
                 .expect("the strategy always produces exactly four distinct keys")
         })
+    }
+
+    #[test]
+    fn tree_hash_combines_the_present_flag_hash() {
+        let flag_hash = |present: bool| {
+            Hash::hash_encodable(present).expect("Hashing a bool should never fail")
+        };
+
+        assert_eq!(PRESENT_FLAG_HASHES[0], flag_hash(false));
+        assert_eq!(PRESENT_FLAG_HASHES[1], flag_hash(true));
+
+        assert_eq!(
+            Tree::<Hash>::default().hash(),
+            Hash::combine_hashes([flag_hash(false)])
+        );
+
+        let node_hash = Hash::hash_bytes(b"node");
+        assert_eq!(
+            Tree::<Hash>::present_hash(node_hash),
+            Hash::combine_hashes([flag_hash(true), node_hash])
+        );
     }
 
     #[test]

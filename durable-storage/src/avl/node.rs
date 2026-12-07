@@ -6,6 +6,7 @@
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
+use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -27,6 +28,7 @@ use octez_riscv_data::merkle_proof::DeserialiserNode;
 use octez_riscv_data::merkle_proof::FromProof;
 use octez_riscv_data::mode::Mode;
 use octez_riscv_data::mode::Normal;
+use octez_riscv_data::mode::Prove;
 use octez_riscv_data::serialisation::deserialise;
 use octez_riscv_data::serialisation::serialise;
 use perfect_derive::perfect_derive;
@@ -117,6 +119,35 @@ impl Clone for StoredIn {
     /// had reached.
     fn clone(&self) -> Self {
         Self(AtomicU64::new(self.0.load(AtomicOrdering::Relaxed)))
+    }
+}
+
+/// The hashes of the balance factors `-2..=2`, the ones a node of a valid AVL tree can hold.
+static BALANCE_FACTOR_HASHES: LazyLock<[Hash; 5]> = LazyLock::new(|| {
+    [-2, -1, 0, 1, 2]
+        .map(|balance_factor| Hash::from_foldable(&Atom::<i8, Normal>::new(balance_factor)))
+});
+
+/// A balance factor of a [`Node`], hashed as [`Node::hash`] needs it.
+pub(crate) trait HashBalanceFactor {
+    /// The hash folding the balance factor with [`HashFold`] produces.
+    fn balance_factor_hash(&self) -> Hash;
+}
+
+impl HashBalanceFactor for Atom<i8, Normal> {
+    fn balance_factor_hash(&self) -> Hash {
+        self.read()
+            .checked_add(2)
+            .and_then(|index| BALANCE_FACTOR_HASHES.get(usize::try_from(index).ok()?))
+            .copied()
+            .unwrap_or_else(|| Hash::from_foldable(self))
+    }
+}
+
+impl HashBalanceFactor for Atom<i8, Prove<'_>> {
+    /// Folds the balance factor: reading it to look its hash up would put it in the proof.
+    fn balance_factor_hash(&self) -> Hash {
+        Hash::from_foldable(self)
     }
 }
 
@@ -439,10 +470,11 @@ impl<TreeId, DataId, M: AtomMode + NodeKeyMode> Node<TreeId, DataId, M> {
     ///
     /// The hash is the one folding this node with [`HashFold`] produces: the hashes of its fields,
     /// combined in the order they are folded in. The key's hash comes from its memo, so that only
-    /// the first hash of a node folds its key.
+    /// the first hash of a node folds its key, and the balance factor's from
+    /// [`HashBalanceFactor`].
     pub(crate) fn hash(&self) -> &Hash
     where
-        Atom<i8, M>: Foldable<HashFold>,
+        Atom<i8, M>: HashBalanceFactor,
         NodeKey<M>: Foldable<HashFold>,
         DataId: Foldable<HashFold>,
         TreeId: Foldable<HashFold>,
@@ -451,7 +483,7 @@ impl<TreeId, DataId, M: AtomMode + NodeKeyMode> Node<TreeId, DataId, M> {
             let key_hash = self.key_hash.get_or_init(|| Hash::from_foldable(&self.key));
 
             Hash::combine_hashes([
-                Hash::from_foldable(&self.balance_factor),
+                self.balance_factor.balance_factor_hash(),
                 *key_hash,
                 Hash::from_foldable(&self.data),
                 Hash::from_foldable(&self.left),
@@ -1442,6 +1474,26 @@ mod tests {
                 left,
                 right,
             })
+    }
+
+    #[test]
+    fn balance_factor_hash_is_the_fold_of_the_balance_factor() {
+        for balance_factor in i8::MIN..=i8::MAX {
+            let atom = Atom::<i8, Normal>::new(balance_factor);
+            let hash = Hash::from_foldable(&atom);
+            assert_eq!(atom.balance_factor_hash(), hash);
+
+            if let Some(index) = usize::try_from(i16::from(balance_factor) + 2)
+                .ok()
+                .filter(|&index| index < BALANCE_FACTOR_HASHES.len())
+            {
+                assert_eq!(BALANCE_FACTOR_HASHES[index], hash);
+            }
+
+            let atom = atom.into_proof();
+            assert_eq!(atom.balance_factor_hash(), hash);
+            assert!(!atom.was_accessed());
+        }
     }
 
     proptest! {
