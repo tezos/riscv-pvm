@@ -8,6 +8,7 @@ use comfy_table::Table;
 use comfy_table::presets::ASCII_MARKDOWN;
 use kernel_bench_utils::datadog::Gauge;
 
+use crate::CommitType;
 use crate::EtherlinkRun;
 use crate::PREFIX;
 
@@ -52,15 +53,39 @@ pub(crate) fn table(gauges: &[Gauge]) -> String {
     table.to_string()
 }
 
-/// Render the runs of the Etherlink lifecycle benchmark as a markdown table, one row per run,
-/// named after how its accounts were drawn.
+/// Render the runs of the Etherlink lifecycle benchmark as markdown tables, one for each way of
+/// committing, in the order of the runs.
+pub(crate) fn etherlink_tables(runs: &[EtherlinkRun]) -> String {
+    let tables: Vec<String> = runs
+        .chunk_by(|a, b| a.commit_type == b.commit_type)
+        .map(|runs| {
+            let heading = match runs[0].commit_type {
+                CommitType::Full => "Full commits",
+                CommitType::Async => "Commits with background Merkle flush",
+                CommitType::AsyncThenFull => {
+                    "Commits with background Merkle flush, the last one full"
+                }
+            };
+            format!("**{heading}**\n\n{}", etherlink_table(runs))
+        })
+        .collect();
+
+    tables.join("\n\n")
+}
+
+/// Render runs of the Etherlink lifecycle benchmark as a markdown table, one row per run, named
+/// after how its accounts were drawn.
 ///
-/// Timings are the means over the run's measured blocks, in milliseconds.
-pub(crate) fn etherlink_table(runs: &[EtherlinkRun]) -> String {
+/// Timings are the means over the run's measured blocks, in milliseconds, but for the final flush
+/// wait, which is once per run. It has a column when a run has one, and the throughput then
+/// includes it.
+fn etherlink_table(runs: &[EtherlinkRun]) -> String {
     let mut table = Table::new();
     table.load_style(ASCII_MARKDOWN);
 
-    table.set_header(vec![
+    let flushes = runs.iter().any(|run| run.final_flush_wait_ms.is_some());
+
+    let mut header = vec![
         "Accounts",
         "Storage access, critical (ms)",
         "Storage access, catch-up (ms)",
@@ -68,10 +93,17 @@ pub(crate) fn etherlink_table(runs: &[EtherlinkRun]) -> String {
         "Commit (ms)",
         "End of block (ms)",
         "Total (ms)",
-        "TPS",
-    ]);
+    ];
+
+    if flushes {
+        header.push("Final flush wait (ms)");
+    }
+
+    header.push("TPS");
+    table.set_header(header);
 
     let millis = |value: f64| format!("{value:.2}");
+    let optional_millis = |value: Option<f64>| value.map_or_else(|| "-".to_owned(), millis);
 
     for run in runs {
         let accounts = if run.zipf_exponent.unwrap_or_default() == 0.0 {
@@ -80,16 +112,22 @@ pub(crate) fn etherlink_table(runs: &[EtherlinkRun]) -> String {
             "Skewed"
         };
 
-        table.add_row(vec![
+        let mut row = vec![
             accounts.to_owned(),
             millis(run.storage_access_critical_ms),
             millis(run.storage_access_catch_up_ms),
             millis(run.hashing_ms),
-            run.commit_ms.map_or_else(|| "-".to_owned(), millis),
+            optional_millis(run.commit_ms),
             millis(run.end_of_block_ms),
             millis(run.block_ms),
-            format!("**{:.0}**", run.transactions_per_second),
-        ]);
+        ];
+
+        if flushes {
+            row.push(optional_millis(run.final_flush_wait_ms));
+        }
+
+        row.push(format!("**{:.0}**", run.transactions_per_second));
+        table.add_row(row);
     }
 
     table.to_string()
@@ -120,27 +158,73 @@ mod tests {
         }
     }
 
-    /// Each run is a row named after how its accounts were drawn, with the throughput in bold.
-    #[test]
-    fn etherlink_table_has_a_row_per_run() {
-        let run = |zipf_exponent| EtherlinkRun {
+    fn etherlink_run(zipf_exponent: Option<f64>, commit_type: CommitType) -> EtherlinkRun {
+        EtherlinkRun {
             transactions_per_block: 10_000,
             zipf_exponent,
+            commit_type,
             storage_access_critical_ms: 12.345,
             storage_access_catch_up_ms: 1.0,
             hashing_ms: 2.0,
             commit_ms: Some(3.0),
             end_of_block_ms: 5.0,
             block_ms: 18.345,
+            final_flush_wait_ms: (commit_type != CommitType::Full).then_some(1234.567),
             transactions_per_second: 54_511.6,
-        };
+        }
+    }
 
-        let rendered = etherlink_table(&[run(Some(0.0)), run(Some(0.7)), run(None)]);
+    /// Each run is a row named after how its accounts were drawn, with the throughput in bold.
+    #[test]
+    fn etherlink_table_has_a_row_per_run() {
+        let rendered = etherlink_table(&[
+            etherlink_run(Some(0.0), CommitType::Full),
+            etherlink_run(Some(0.7), CommitType::Full),
+        ]);
 
-        assert_eq!(rendered.matches("| Uniform ").count(), 2, "{rendered}");
-        assert_eq!(rendered.matches("| Skewed ").count(), 1, "{rendered}");
+        assert!(rendered.contains("| Uniform "), "{rendered}");
+        assert!(rendered.contains("| Skewed "), "{rendered}");
         assert!(rendered.contains("12.35"), "{rendered}");
         assert!(rendered.contains("**54512**"), "{rendered}");
+        assert!(!rendered.contains("Final flush wait"), "{rendered}");
+    }
+
+    /// Accounts drawn without a Zipf exponent are uniform too.
+    #[test]
+    fn etherlink_table_names_no_exponent_uniform() {
+        let rendered = etherlink_table(&[etherlink_run(None, CommitType::Full)]);
+
+        assert!(rendered.contains("| Uniform "), "{rendered}");
+    }
+
+    /// Only runs that flush in the background have a final flush wait to show.
+    #[test]
+    fn etherlink_table_shows_the_final_flush_wait() {
+        let rendered = etherlink_table(&[etherlink_run(Some(0.0), CommitType::Async)]);
+
+        assert!(rendered.contains("Final flush wait (ms)"), "{rendered}");
+        assert!(rendered.contains("1234.57"), "{rendered}");
+    }
+
+    /// Runs that flush in the background are in a table of their own, after the others.
+    #[test]
+    fn etherlink_tables_are_split_by_commits() {
+        let rendered = etherlink_tables(&[
+            etherlink_run(Some(0.0), CommitType::Full),
+            etherlink_run(Some(0.7), CommitType::Full),
+            etherlink_run(Some(0.0), CommitType::Async),
+        ]);
+
+        let (full, background) = rendered
+            .split_once("\n\n**Commits with background Merkle flush**\n\n")
+            .unwrap_or_else(|| panic!("{rendered}"));
+
+        assert!(full.starts_with("**Full commits**\n\n|"), "{rendered}");
+
+        for (table, rows) in [(full, 2), (background, 1)] {
+            let count = table.matches("| Uniform ").count() + table.matches("| Skewed ").count();
+            assert_eq!(count, rows, "{rendered}");
+        }
     }
 
     /// One run of one shape: the tags are the same on every row, so the column is left out and
