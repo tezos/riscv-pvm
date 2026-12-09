@@ -74,6 +74,8 @@
 //! - `ZIPF_EXPONENT`: draw the senders and recipients of transfers from a Zipf distribution of
 //!   this exponent over the accounts, rather than uniformly. Popular accounts are spread across the
 //!   key space, as each account's keys are derived from its rank.
+//! - `NODE_CACHE_MIB`: capacity in MiB of the block cache for Merkle node bodies in the run's
+//!   repository. Unset uses the default of [`RepositoryConfig`].
 //! - `JSON_OUT`: append the means of the timed parts and the throughput to this file, as one line
 //!   of JSON per run.
 //! - `PAGE_CACHE_DROPPED`: set by a caller that dropped the page cache before the run, so that
@@ -108,6 +110,7 @@
 //! [`Registry::commit`]: octez_riscv_durable_storage::registry::Registry::commit
 //! [`Registry::commit_async`]: octez_riscv_durable_storage::registry::Registry::commit_async
 //! [`Registry::commit_partial`]: octez_riscv_durable_storage::registry::Registry::commit_partial
+//! [`RepositoryConfig`]: octez_riscv_durable_storage::repo::RepositoryConfig
 
 mod erc20_trace;
 mod random;
@@ -133,6 +136,7 @@ use octez_riscv_durable_storage::database::DirectoryManager;
 use octez_riscv_durable_storage::gc_space::disk_usage;
 use octez_riscv_durable_storage::key::Key;
 use octez_riscv_durable_storage::registry::PendingCommit;
+use octez_riscv_durable_storage::repo::RepositoryConfig;
 use rand::prelude::*;
 use rand::rngs::SmallRng;
 use serde::Deserialize;
@@ -224,6 +228,8 @@ const RUN_FLAG: &str = "RUN_ETHERLINK_BENCH";
 const PREPOPULATED_DIR: &str = "prepopulated";
 const PREPOPULATED_MANIFEST: &str = "prepopulated.json";
 const RUN_DIR: &str = "run";
+
+const MIB: usize = 1 << 20;
 
 const ACCOUNT_INFO_SIZE: usize = 77;
 const BALANCE_SIZE: usize = 32;
@@ -325,6 +331,8 @@ struct Config {
     gc_keep_commits: usize,
     /// `None` to draw accounts uniformly.
     zipf_exponent: Option<f64>,
+    /// How the run's repository is opened.
+    repository: RepositoryConfig,
     shape: Shape,
 }
 
@@ -388,6 +396,10 @@ impl Config {
         eprintln!("  hash state roots         {}", self.hash_state_roots);
         eprintln!("  commit type              {}", self.commit_type);
         eprintln!("  GC                       {gc}");
+        eprintln!(
+            "  node cache               {} MiB",
+            self.repository.node_cache_capacity / MIB
+        );
     }
 
     /// Describe how accounts are drawn.
@@ -410,6 +422,11 @@ impl Config {
     }
 
     fn from_env() -> Self {
+        let mut repository = RepositoryConfig::default();
+        if std::env::var_os("NODE_CACHE_MIB").is_some() {
+            repository.node_cache_capacity = env_usize("NODE_CACHE_MIB", 0) * MIB;
+        }
+
         let config = Self {
             block_count: env_usize("BLOCK_COUNT", BLOCK_COUNT),
             warm_up_blocks: env_usize("WARM_UP_BLOCKS", WARM_UP_BLOCKS),
@@ -424,6 +441,7 @@ impl Config {
             gc_interval_blocks: env_usize("GC_INTERVAL_BLOCKS", GC_INTERVAL_BLOCKS),
             gc_keep_commits: env_usize("GC_KEEP_COMMITS", GC_KEEP_COMMITS),
             zipf_exponent: env_f64("ZIPF_EXPONENT"),
+            repository,
             shape: Shape {
                 eth_account_count: env_usize("ETH_ACCOUNT_COUNT", ETH_ACCOUNT_COUNT),
                 evm_world_state_keys_count: env_usize(
@@ -903,10 +921,11 @@ fn build_prepopulated(bench_dir: &Path, config: &Config, workload: &Workload) ->
 }
 
 /// Build the run's repository from the prepopulated one, and check its registry out.
-fn open_run(bench_dir: &BenchDir, manifest: &Manifest) -> (DirectoryManager, Reg) {
+fn open_run(bench_dir: &BenchDir, config: &Config, manifest: &Manifest) -> (DirectoryManager, Reg) {
     let run_dir = bench_dir.run();
     build_run_repo(&bench_dir.path.join(PREPOPULATED_DIR), &run_dir);
-    let repo = DirectoryManager::new(&run_dir).expect("Failed to create directory manager");
+    let repo = DirectoryManager::with_config(&run_dir, config.repository)
+        .expect("Failed to create directory manager");
     let registry = Reg::checkout(repo.clone(), manifest.commit_id)
         .expect("Checking out the prepopulated commit should succeed");
     (repo, registry)
@@ -1053,6 +1072,8 @@ struct Chain<'a> {
     accounts: Accounts,
     /// The timed parts of the measured blocks.
     times: Vec<BlockTimes>,
+    /// The Merkle store's block cache data hits and misses when last printed.
+    last_cache: (u64, u64),
     /// The checkouts before the measured blocks.
     checkout_times: Vec<Duration>,
     /// The collections after the measured blocks.
@@ -1295,6 +1316,9 @@ impl Chain<'_> {
         if measured {
             self.times.push(times);
         }
+        if env_bool("MERKLE_STATS", false) {
+            self.print_merkle_stats();
+        }
 
         let interval = self.config.gc_interval_blocks;
         if interval > 0 && self.block_number.is_multiple_of(interval) {
@@ -1302,6 +1326,101 @@ impl Chain<'_> {
             eprintln!("GC after {label}: {description}");
             if measured {
                 self.gc_times.push(gc_times);
+            }
+        }
+    }
+
+    /// Print what the Merkle workers did since the last call.
+    fn print_merkle_stats(&mut self) {
+        for index in 0..REGISTRY_SIZE {
+            let stats = self
+                .registry
+                .database(index)
+                .expect("The database index should be valid")
+                .take_merkle_stats();
+            if stats.commands == 0 {
+                continue;
+            }
+            let name = DATABASE_NAMES
+                .get(index)
+                .map_or_else(|| format!("backup {index}"), |name| (*name).to_owned());
+            eprintln!(
+                "    {name:<22} commands {:>7}, node loads {:>7} in {:>8.2} ms, apply {:>8.2} ms, \
+                 warm {:>7} keys in {:>8.2} ms, queue depth mean {:>8.0} max {:>7}",
+                stats.commands,
+                stats.node_loads,
+                stats.node_load_nanos as f64 / 1e6,
+                stats.apply_nanos as f64 / 1e6,
+                stats.warm_keys,
+                stats.warm_nanos as f64 / 1e6,
+                stats.depth_sum as f64 / stats.commands as f64,
+                stats.depth_max,
+            );
+        }
+
+        let histogram = octez_riscv_durable_storage::merkle_stats::take_histogram();
+        let total: u64 = histogram.iter().map(|(_, count)| count).sum();
+        if total > 0 {
+            let quantile = |q: f64| {
+                let mut seen = 0;
+                for (bound, count) in &histogram {
+                    seen += count;
+                    if seen as f64 >= q * total as f64 {
+                        return *bound as f64 / 1e3;
+                    }
+                }
+                0.0
+            };
+            let buckets: Vec<String> = histogram
+                .iter()
+                .map(|(bound, count)| format!("{:.0}us:{count}", *bound as f64 / 1e3))
+                .collect();
+            eprintln!(
+                "    node loads {total}: p50 >= {:.1} us, p90 >= {:.1} us, p99 >= {:.1} us [{}]",
+                quantile(0.5),
+                quantile(0.9),
+                quantile(0.99),
+                buckets.join(" "),
+            );
+        }
+
+        if let Some(statistics) = self.repo.merkle_store().statistics() {
+            let ticker = |name: &str| {
+                statistics
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix(name)?
+                            .strip_prefix(" COUNT : ")?
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0u64)
+            };
+            let hit = ticker("rocksdb.block.cache.data.hit");
+            let miss = ticker("rocksdb.block.cache.data.miss");
+            let (last_hit, last_miss) = self.last_cache;
+            self.last_cache = (hit, miss);
+            eprintln!(
+                "    node block cache: hits {}, misses {}",
+                hit - last_hit,
+                miss - last_miss
+            );
+        }
+    }
+
+    /// Print the read histograms of the Merkle store, if it collects statistics.
+    fn print_rocksdb_histograms(&self) {
+        let Some(statistics) = self.repo.merkle_store().statistics() else {
+            return;
+        };
+        for name in [
+            "rocksdb.db.get.micros",
+            "rocksdb.read.block.get.micros",
+            "rocksdb.sst.read.micros",
+            "rocksdb.bytes.per.read",
+        ] {
+            if let Some(line) = statistics.lines().find(|line| line.starts_with(name)) {
+                eprintln!("  {line}");
             }
         }
     }
@@ -1677,7 +1796,7 @@ fn main() {
     let workload = Workload::new(&mut rand::rng(), config.transactions_per_block);
     let run_dir = bench_dir.run();
     let mut manifest = prepopulated(&bench_dir.path, &config, &workload);
-    let (mut repo, mut registry) = open_run(&bench_dir, &manifest);
+    let (mut repo, mut registry) = open_run(&bench_dir, &config, &manifest);
     if !has_accounts(&registry, &config) {
         eprintln!(
             "Deleting the prepopulated repository at {}: it does not hold the accounts of the \
@@ -1688,7 +1807,7 @@ fn main() {
         drop(repo);
         remove_dir(&run_dir);
         manifest = build_prepopulated(&bench_dir.path, &config, &workload);
-        (repo, registry) = open_run(&bench_dir, &manifest);
+        (repo, registry) = open_run(&bench_dir, &config, &manifest);
         assert!(
             has_accounts(&registry, &config),
             "The prepopulated repository should hold the accounts of the transfers"
@@ -1726,6 +1845,7 @@ fn main() {
         rng: rand::rng(),
         accounts: Accounts::new(&config),
         times: Vec::new(),
+        last_cache: (0, 0),
         checkout_times: Vec::new(),
         gc_times: Vec::new(),
     };
@@ -1750,4 +1870,5 @@ fn main() {
     if let Some(path) = std::env::var_os("JSON_OUT") {
         chain.write_summary(Path::new(&path));
     }
+    chain.print_rocksdb_histograms();
 }

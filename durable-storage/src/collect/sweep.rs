@@ -98,6 +98,10 @@ pub fn sweep(
     // so settling a node keeps it out of the scan until the floor passes the newest retained root.
     let newest = roots.values().copied().max().unwrap_or(floor);
 
+    // Collection is refused while a commit is pending, so this is normally empty. A node left in it
+    // would have no `written` entry for this round to list, nor edges into its children.
+    store.flush_nodes()?;
+
     let mut swept = SweptNodes::default();
 
     // The last entry settled, so the next batch resumes after it rather than re-reading entries

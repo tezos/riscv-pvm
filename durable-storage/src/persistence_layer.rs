@@ -29,13 +29,15 @@
 
 #![cfg(rocksdb)]
 
-use std::mem::ManuallyDrop;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use bincode::BorrowDecode;
 use bincode::Encode;
 use octez_riscv_data::hash::Hash;
+use once_cell::sync::OnceCell;
 use rocksdb::ColumnFamilyDescriptor;
 use rocksdb::MergeOperands;
 use rocksdb::checkpoint::Checkpoint;
@@ -262,17 +264,29 @@ const BLOOM_FILTER_BITS_PER_KEY: f64 = 10.0;
 /// hash, values by their key - which is exactly the shape bloom filters serve. Without them a
 /// lookup consults the index of every file whose key range covers the key, which for hash-spread
 /// keys is most of them.
-fn add_bloom_filters(options: &mut rocksdb::Options) {
+///
+/// Blocks are cached in `block_cache` if given, and otherwise in a cache RocksDB creates for these
+/// options alone.
+fn add_bloom_filters(options: &mut rocksdb::Options, block_cache: Option<&rocksdb::Cache>) {
     let mut table_options = rocksdb::BlockBasedOptions::default();
     table_options.set_bloom_filter(BLOOM_FILTER_BITS_PER_KEY, false);
+
+    if let Some(block_cache) = block_cache {
+        table_options.set_block_cache(block_cache);
+    }
 
     options.set_block_based_table_factory(&table_options);
 }
 
 fn rocksdb_default_options() -> rocksdb::Options {
+    rocksdb_options(None)
+}
+
+/// The options shared by everything here, with blocks cached as [`add_bloom_filters`] describes.
+fn rocksdb_options(block_cache: Option<&rocksdb::Cache>) -> rocksdb::Options {
     let mut options = rocksdb::Options::default();
     set_memtable_to_hash_link_list(&mut options);
-    add_bloom_filters(&mut options);
+    add_bloom_filters(&mut options, block_cache);
     options.set_level_zero_file_num_compaction_trigger(LEVEL_ZERO_COMPACTION_TRIGGER);
     options.set_level_zero_slowdown_writes_trigger(LEVEL_ZERO_SLOWDOWN_WRITES_TRIGGER);
     options.set_level_zero_stop_writes_trigger(LEVEL_ZERO_STOP_WRITES_TRIGGER);
@@ -312,8 +326,10 @@ fn rocksdb_blob_cf_creation_options() -> rocksdb::Options {
 /// No merge operator: nodes are written whole and never appended to, unlike values, which take
 /// offset writes. Otherwise the same as everything else here - the store is looked up by content
 /// hash, so it wants the same filters and the same compaction cadence.
-pub(crate) fn rocksdb_node_store_options() -> rocksdb::Options {
-    let mut options = rocksdb_default_options();
+///
+/// Blocks are cached in `block_cache` if given, and otherwise in RocksDB's default cache.
+pub(crate) fn rocksdb_node_store_options(block_cache: Option<&rocksdb::Cache>) -> rocksdb::Options {
+    let mut options = rocksdb_options(block_cache);
     options.create_if_missing(true);
     options
 }
@@ -325,6 +341,26 @@ pub(crate) fn rocksdb_node_store_options() -> rocksdb::Options {
 /// memtable again to record almost nothing.
 pub(crate) fn rocksdb_meta_options() -> rocksdb::Options {
     rocksdb::Options::default()
+}
+
+/// Options for writing to a working database, which skip the write-ahead log.
+///
+/// A working database is never reopened after a crash, and its state leaves it only through
+/// [`Checkpoint::create_checkpoint`], which flushes the memtable first.
+static WORKING_WRITE_OPTIONS: LazyLock<rocksdb::WriteOptions> = LazyLock::new(|| {
+    let mut options = rocksdb::WriteOptions::default();
+    options.disable_wal(true);
+    options
+});
+
+/// Turns `options` into those of a working database, which is closed without flushing.
+///
+/// RocksDB flushes writes that skipped the write-ahead log when it closes, and a working database
+/// is only closed to be destroyed.
+fn rocksdb_working_options(mut options: rocksdb::Options) -> rocksdb::Options {
+    options
+        .get_options_from_string("avoid_flush_during_shutdown=true")
+        .expect("RocksDB should accept the option")
 }
 
 /// These options are used for opening a rocksdb instance from a checkpoint.
@@ -451,6 +487,67 @@ fn publish_staged_commit(staged: &Path, commit_path: &Path) -> Result<Publish, O
     }
 }
 
+/// What opening a working database for the first time has to do.
+#[derive(Debug, Clone, Copy)]
+enum OpenAs {
+    /// Create an empty database.
+    New,
+
+    /// Open the checkpoint already at the path.
+    Checkpoint,
+}
+
+/// A working RocksDB instance, opened when first accessed.
+///
+/// A database that is never accessed is then never opened: a copy kept only to revert to, or an
+/// empty database that is replaced before it is used.
+#[derive(Debug)]
+struct LazyDb {
+    instance: OnceCell<rocksdb::DB>,
+    path: PathBuf,
+    open_as: OpenAs,
+}
+
+impl LazyDb {
+    fn new(path: PathBuf, open_as: OpenAs) -> Self {
+        Self {
+            instance: OnceCell::new(),
+            path,
+            open_as,
+        }
+    }
+
+    /// The instance, opening it if this is the first access.
+    ///
+    /// Concurrent first accesses wait for a single open. A failed open is retried by the next
+    /// access.
+    fn get(&self) -> Result<&rocksdb::DB, OperationalError> {
+        self.instance.get_or_try_init(|| match self.open_as {
+            OpenAs::New => {
+                let options = rocksdb_working_options(rocksdb_creation_options());
+                let mut db = rocksdb::DB::open(&options, &self.path)
+                    .map_err(|error| OperationalError::OpenRocksDbFailed { error })?;
+                db.create_cf(BLOB_CF, &rocksdb_blob_cf_creation_options())
+                    .map_err(|error| OperationalError::ColumnFamilyCreationFailed {
+                        name: BLOB_CF.to_owned(),
+                        error,
+                    })?;
+                Ok(db)
+            }
+
+            OpenAs::Checkpoint => rocksdb::DB::open_cf_descriptors(
+                &rocksdb_working_options(rocksdb_checkpoint_options()),
+                &self.path,
+                [
+                    ColumnFamilyDescriptor::new(KV_CF, rocksdb_checkpoint_options()),
+                    ColumnFamilyDescriptor::new(BLOB_CF, rocksdb_checkpoint_options()),
+                ],
+            )
+            .map_err(|error| OperationalError::OpenRocksDbFailed { error }),
+        })
+    }
+}
+
 /// Persistence layer for durable solution used by the RISC-V PVM.
 ///
 /// Invariants:
@@ -458,12 +555,8 @@ fn publish_staged_commit(staged: &Path, commit_path: &Path) -> Result<Publish, O
 ///   assumed to not be modified / known outside of this instance.
 #[derive(Debug)]
 pub struct PersistenceLayer {
-    /// The underlying handle to the RocksDB instance.
-    ///
-    /// [`ManuallyDrop`] is used to ensure safety when dropping [`PersistenceLayer`]. Calling
-    /// [`rocksdb::DB::destroy`] requires all connections to that path to be closed, which is called
-    /// in [`rocksdb::DB`]'s drop method.
-    db_instance: ManuallyDrop<rocksdb::DB>,
+    /// The working RocksDB instance, opened when first accessed.
+    db: LazyDb,
 
     /// The [`TempDir`] holding the rocksdb instance.
     ///
@@ -486,32 +579,27 @@ impl PersistenceLayer {
         let tempdir = repo.temp_database_dir()?;
         let checkpoint_path = tempdir.path().join("checkpoint");
 
-        // Note that we want the checkpoint object to be dropped before opening the DB in order to
-        // call its destroy method to avoid UB. This happens in this unit expression.
+        // The checkpoint is taken now, as it is what fixes the state of the clone. Only opening it
+        // is deferred.
         Checkpoint::new(db)
             .map_err(|error| OperationalError::CheckpointCreationFailed { error })?
             .create_checkpoint(&checkpoint_path)
             .map_err(|error| OperationalError::CheckpointCreationFailed { error })?;
 
-        let temp_db = rocksdb::DB::open_cf_descriptors(
-            &rocksdb_checkpoint_options(),
-            &checkpoint_path,
-            [
-                ColumnFamilyDescriptor::new(KV_CF, rocksdb_checkpoint_options()),
-                ColumnFamilyDescriptor::new(BLOB_CF, rocksdb_checkpoint_options()),
-            ],
-        )
-        .map_err(|error| OperationalError::OpenRocksDbFailed { error })?;
-
         Ok(Self {
-            db_instance: ManuallyDrop::new(temp_db),
+            db: LazyDb::new(checkpoint_path, OpenAs::Checkpoint),
             _tempdir: tempdir,
             merkle: repo.merkle_store().clone(),
         })
     }
 
-    fn blob_cf(&self) -> &rocksdb::ColumnFamily {
-        blob_cf_of(&self.db_instance)
+    /// The working RocksDB instance, opening it if this is the first access.
+    fn db(&self) -> Result<&rocksdb::DB, OperationalError> {
+        self.db.get()
+    }
+
+    fn blob_cf(&self) -> Result<&rocksdb::ColumnFamily, OperationalError> {
+        self.db().map(blob_cf_of)
     }
 
     /// The repository-wide store holding this database's Merkle node bodies.
@@ -534,11 +622,11 @@ impl ReadableKeyValueStore for PersistenceLayer {
     type Merkle = MerkleWorker<Self>;
 
     fn blob_get(&self, key: impl AsRef<[u8]>) -> Result<impl AsRef<[u8]>, Error> {
-        blob_get_from(&self.db_instance, key.as_ref())
+        blob_get_from(self.db()?, key.as_ref())
     }
 
     fn get(&self, key: impl AsRef<[u8]>) -> Result<impl AsRef<[u8]>, Error> {
-        get_from(&self.db_instance, key.as_ref())
+        get_from(self.db()?, key.as_ref())
     }
 }
 
@@ -549,8 +637,8 @@ impl ReadableKeyValueStore for PersistenceLayer {
 pub struct ReadOnlyPersistenceLayer {
     /// The underlying handle to the RocksDB instance.
     ///
-    /// Unlike [`PersistenceLayer`], no manual-drop is needed: dropping this closes the handle
-    /// and there is nothing to destroy afterwards.
+    /// Unlike [`PersistenceLayer`], it is opened straight away, and there is nothing to destroy
+    /// once it is dropped.
     db_instance: rocksdb::DB,
 
     /// Where Merkle node bodies are read from.
@@ -620,44 +708,34 @@ impl WriteableKeyValueStore for PersistenceLayer {
         let tempdir = repo.temp_database_dir()?;
         let new_db_path = tempdir.path().join("checkpoint");
 
-        let mut db = rocksdb::DB::open(&rocksdb_creation_options(), &new_db_path)
-            .map_err(|error| OperationalError::OpenRocksDbFailed { error })?;
-        db.create_cf(BLOB_CF, &rocksdb_blob_cf_creation_options())
-            .map_err(|error| OperationalError::ColumnFamilyCreationFailed {
-                name: BLOB_CF.to_owned(),
-                error,
-            })?;
-
         Ok(Self {
-            db_instance: ManuallyDrop::new(db),
+            db: LazyDb::new(new_db_path, OpenAs::New),
             _tempdir: tempdir,
             merkle: repo.merkle_store().clone(),
         })
     }
 
     fn try_clone(&self, repo: &Self::Repo) -> Result<Self, OperationalError> {
-        Self::clone_as_checkpoint(&self.db_instance, repo)
+        Self::clone_as_checkpoint(self.db()?, repo)
     }
 
-    fn node_set(
+    fn node_store(
         &self,
         key: impl AsRef<[u8]>,
         data: impl AsRef<[u8]>,
         children: impl IntoIterator<Item = Hash>,
+        seq: crate::journal::Seq,
     ) -> Result<(), OperationalError> {
-        self.merkle.set_node(key.as_ref(), data.as_ref(), children)
+        self.merkle
+            .store_node(key.as_ref(), data.as_ref(), children, seq)
+    }
+
+    fn node_flush(&self) -> Result<(), OperationalError> {
+        self.merkle.flush_nodes()
     }
 
     fn node_delete(&self, key: impl AsRef<[u8]>) -> Result<(), OperationalError> {
         self.merkle.delete(key.as_ref())
-    }
-
-    fn node_written_at(
-        &self,
-        seq: crate::journal::Seq,
-        key: impl AsRef<[u8]>,
-    ) -> Result<(), OperationalError> {
-        self.merkle.log_written(seq, key.as_ref())
     }
 
     fn blob_set(
@@ -666,8 +744,8 @@ impl WriteableKeyValueStore for PersistenceLayer {
         data: impl AsRef<[u8]>,
     ) -> Result<(), OperationalError> {
         let key = key.as_ref();
-        self.db_instance
-            .put_cf(self.blob_cf(), key, data.as_ref())
+        self.db()?
+            .put_cf_opt(self.blob_cf()?, key, data.as_ref(), &WORKING_WRITE_OPTIONS)
             .map_err(|error| OperationalError::PutFailed {
                 column: BLOB_CF.to_string(),
                 key: key.to_owned(),
@@ -677,8 +755,8 @@ impl WriteableKeyValueStore for PersistenceLayer {
 
     fn blob_delete(&self, key: impl AsRef<[u8]>) -> Result<(), OperationalError> {
         let key = key.as_ref();
-        self.db_instance
-            .delete_cf(self.blob_cf(), key)
+        self.db()?
+            .delete_cf_opt(self.blob_cf()?, key, &WORKING_WRITE_OPTIONS)
             .map_err(|error| OperationalError::DeleteFailed {
                 column: BLOB_CF.to_string(),
                 key: key.to_owned(),
@@ -687,8 +765,8 @@ impl WriteableKeyValueStore for PersistenceLayer {
     }
 
     fn set(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<(), OperationalError> {
-        self.db_instance
-            .put(key.as_ref(), value.as_ref())
+        self.db()?
+            .put_opt(key.as_ref(), value.as_ref(), &WORKING_WRITE_OPTIONS)
             .map_err(|error| OperationalError::PutFailed {
                 column: KV_CF.to_owned(),
                 key: key.as_ref().to_owned(),
@@ -706,7 +784,7 @@ impl WriteableKeyValueStore for PersistenceLayer {
         // operation to check if the existing value length is shorter than the offset.
         if offset > 0 {
             // `may_exist` can be cheaper than `get`
-            let may_exist = self.db_instance.key_may_exist(&key);
+            let may_exist = self.db()?.key_may_exist(&key);
             if !may_exist {
                 return Err(InvalidArgumentError::OffsetTooLarge)?;
             }
@@ -730,8 +808,8 @@ impl WriteableKeyValueStore for PersistenceLayer {
         let payload = octez_riscv_data::serialisation::serialise(payload_struct)
             .expect("Merge operator serialisation should always succeed");
 
-        self.db_instance
-            .merge(key.as_ref(), payload)
+        self.db()?
+            .merge_opt(key.as_ref(), payload, &WORKING_WRITE_OPTIONS)
             .map_err(|error| {
                 Error::from(OperationalError::MergeFailed {
                     key: key.as_ref().to_owned(),
@@ -742,8 +820,8 @@ impl WriteableKeyValueStore for PersistenceLayer {
     }
 
     fn delete(&self, key: impl AsRef<[u8]>) -> Result<(), OperationalError> {
-        self.db_instance
-            .delete(key.as_ref())
+        self.db()?
+            .delete_opt(key.as_ref(), &WORKING_WRITE_OPTIONS)
             .map_err(|error| OperationalError::DeleteFailed {
                 column: KV_CF.to_owned(),
                 key: key.as_ref().to_owned(),
@@ -756,7 +834,7 @@ impl PersistentKeyValueStore for PersistenceLayer {
     fn commit_to_path(&self, path: &Path) -> Result<(), OperationalError> {
         // Note that we want the checkpoint object to be dropped before opening the DB in order to
         // call its destroy method to avoid UB. This happens in this unit expression.
-        let checkpoint = Checkpoint::new(&self.db_instance)
+        let checkpoint = Checkpoint::new(self.db()?)
             .map_err(|error| OperationalError::CheckpointCreationFailed { error })?;
         checkpoint
             .create_checkpoint(path)
@@ -889,18 +967,8 @@ impl PersistentKeyValueStore for PersistenceLayer {
             .create_checkpoint(&checkpoint_path)
             .map_err(|error| OperationalError::CheckpointCreationFailed { error })?;
 
-        let database = rocksdb::DB::open_cf_descriptors(
-            &rocksdb_checkpoint_options(),
-            &checkpoint_path,
-            [
-                ColumnFamilyDescriptor::new(KV_CF, rocksdb_checkpoint_options()),
-                ColumnFamilyDescriptor::new(BLOB_CF, rocksdb_checkpoint_options()),
-            ],
-        )
-        .map_err(|error| OperationalError::OpenRocksDbFailed { error })?;
-
         Ok(Self {
-            db_instance: ManuallyDrop::new(database),
+            db: LazyDb::new(checkpoint_path, OpenAs::Checkpoint),
             _tempdir: working_path,
             merkle: repo.merkle_store().clone(),
         })
@@ -918,15 +986,17 @@ impl Drop for PersistenceLayer {
     /// Databases created from a new or clone operation will have `temp_initial_db_path` set. These
     /// databases do not have to be saved on disk as they have not been committed to storage.
     fn drop(&mut self) {
-        let db_path = self.db_instance.path().to_path_buf();
+        // [`rocksdb::DB::destroy`] requires the instance to be closed, if it was ever opened.
+        drop(self.db.instance.take());
 
-        // Safety: This manual drop is called in this object's drop method.
-        unsafe {
-            ManuallyDrop::drop(&mut self.db_instance);
+        // A new database that was never opened has nothing on disk.
+        let db_path = &self.db.path;
+        if !db_path.exists() {
+            return;
         }
 
         let options = rocksdb_creation_options();
-        if let Err(e) = rocksdb::DB::destroy(&options, &db_path) {
+        if let Err(e) = rocksdb::DB::destroy(&options, db_path) {
             log::error!("Failed to destroy temporary rocksdb at {db_path:?}: {e}");
         }
     }
@@ -950,7 +1020,7 @@ mod tests {
     use crate::storage::setup_repo;
 
     fn checkpoint_db_path(db: &PersistenceLayer) -> PathBuf {
-        db.db_instance.path().to_path_buf()
+        db.db.path.clone()
     }
 
     fn string_of_length(len: usize) -> impl Strategy<Value = String> {
@@ -1070,6 +1140,48 @@ mod tests {
     }
 
     #[test]
+    fn test_new_database_is_created_on_first_access() {
+        let (_keepalive, repo) = setup_repo();
+        let db = PersistenceLayer::new(&repo).expect("Creating a database should succeed");
+        let path = checkpoint_db_path(&db);
+
+        assert!(!path.exists());
+
+        assert_key_missing(&db, b"key");
+        assert!(path.exists());
+
+        drop(db);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_unaccessed_clone_holds_the_state_it_was_cloned_at() {
+        let (_keepalive, repo) = setup_repo();
+        let source = PersistenceLayer::new(&repo).expect("Creating a database should succeed");
+        source
+            .set(b"key", b"before")
+            .expect("Setting a value should succeed");
+
+        let clone = source.try_clone(&repo).expect("Cloning should succeed");
+        let unaccessed = source.try_clone(&repo).expect("Cloning should succeed");
+        assert!(clone.db.instance.get().is_none());
+
+        source
+            .set(b"key", b"after")
+            .expect("Setting a value should succeed");
+
+        let value = clone.get(b"key").expect("The key should be in the clone");
+        assert_eq!(value.as_ref(), b"before");
+
+        // A clone that was never opened is still removed.
+        let path = checkpoint_db_path(&unaccessed);
+        assert!(path.exists());
+        assert!(unaccessed.db.instance.get().is_none());
+        drop(unaccessed);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn test_basic_ops() {
         let test = |value_a: String, value_b: String| {
             let (_keepalive, repo) = setup_repo();
@@ -1096,8 +1208,12 @@ mod tests {
             assert_blob_value(&db, &blob);
 
             assert_eq!(
-                db.db_instance
-                    .property_value_cf(db.blob_cf(), ESTIMATE_NUM_KEYS),
+                db.db()
+                    .expect("Opening the database should succeed")
+                    .property_value_cf(
+                        db.blob_cf().expect("Opening the database should succeed"),
+                        ESTIMATE_NUM_KEYS
+                    ),
                 Ok(Some("2".to_string()))
             );
 
@@ -1106,8 +1222,12 @@ mod tests {
             assert_blob_missing(&db, key);
 
             assert_eq!(
-                db.db_instance
-                    .property_value_cf(db.blob_cf(), ESTIMATE_NUM_KEYS),
+                db.db()
+                    .expect("Opening the database should succeed")
+                    .property_value_cf(
+                        db.blob_cf().expect("Opening the database should succeed"),
+                        ESTIMATE_NUM_KEYS
+                    ),
                 Ok(Some("1".to_string()))
             );
 
@@ -1123,8 +1243,12 @@ mod tests {
             assert!(matches!(db.blob_delete(nonexistent_blob.hash()), Ok(())));
 
             assert_eq!(
-                db.db_instance
-                    .property_value_cf(db.blob_cf(), ESTIMATE_NUM_KEYS),
+                db.db()
+                    .expect("Opening the database should succeed")
+                    .property_value_cf(
+                        db.blob_cf().expect("Opening the database should succeed"),
+                        ESTIMATE_NUM_KEYS
+                    ),
                 Ok(Some("0".to_string()))
             );
         };
@@ -1701,6 +1825,130 @@ mod tests {
         for id in [commit_id, empty_id] {
             let db = PersistenceLayer::checkout(&repo, &id).expect("Failed to checkout commit");
             assert_blob_value(&db, &blob);
+        }
+    }
+
+    /// The files in `path` with the given extension.
+    fn files_with_extension(path: &Path, extension: &str) -> Vec<PathBuf> {
+        std::fs::read_dir(path)
+            .expect("Database directory should be readable")
+            .map(|entry| entry.expect("Directory entry should be readable").path())
+            .filter(|file| file.extension().is_some_and(|found| found == extension))
+            .collect()
+    }
+
+    /// Write to both column families of `db` through every operation that writes.
+    fn write_unlogged(db: &PersistenceLayer, blob: &HashedData<&[u8]>) {
+        db.set(b"set", b"value").expect("Setting should succeed");
+        db.set(b"written", b"value")
+            .expect("Setting should succeed");
+        db.write(b"written", 3, b"ley")
+            .expect("Writing should succeed");
+        db.set(b"deleted", b"value")
+            .expect("Setting should succeed");
+        db.delete(b"deleted").expect("Deleting should succeed");
+        db.blob_set(blob.hash(), blob.data())
+            .expect("Setting a blob should succeed");
+        db.blob_set(b"deleted", b"value")
+            .expect("Setting a blob should succeed");
+        db.blob_delete(b"deleted")
+            .expect("Deleting a blob should succeed");
+    }
+
+    /// Check that `db` holds what [`write_unlogged`] wrote.
+    fn assert_unlogged_writes(db: &impl ReadableKeyValueStore, blob: &HashedData<&[u8]>) {
+        let get = |key: &[u8]| db.get(key).map(|value| value.as_ref().to_vec());
+
+        assert_eq!(get(b"set").expect("The key should be set"), b"value");
+        assert_eq!(get(b"written").expect("The key should be set"), b"valley");
+        assert_key_missing(db, b"deleted");
+        assert_blob_value(db, blob);
+        assert!(matches!(
+            db.blob_get(b"deleted"),
+            Err(Error::InvalidArgument(InvalidArgumentError::KeyNotFound))
+        ));
+    }
+
+    #[test]
+    fn test_working_database_writes_skip_the_log() {
+        let (_keepalive, repo) = setup_repo();
+        let blob = HashedData::from_data(b"blob".as_slice());
+
+        let db = PersistenceLayer::new(&repo).expect("Creating a database should succeed");
+        write_unlogged(&db, &blob);
+        assert_unlogged_writes(&db, &blob);
+
+        let logs = files_with_extension(&checkpoint_db_path(&db), "log");
+        assert!(!logs.is_empty(), "RocksDB should have created a log");
+        for log in logs {
+            let length = std::fs::metadata(&log)
+                .expect("Metadata should be readable")
+                .len();
+            assert_eq!(length, 0, "{log:?} should be empty");
+        }
+    }
+
+    /// A commit and a clone hold every write made before them, although none was logged. This
+    /// relies on `rocksdb` creating checkpoints with a `log_size_for_flush` of zero.
+    #[test]
+    fn test_unlogged_writes_reach_commits_and_clones() {
+        let (_keepalive, repo) = setup_repo();
+        let blob = HashedData::from_data(b"blob".as_slice());
+
+        let db = PersistenceLayer::new(&repo).expect("Creating a database should succeed");
+        write_unlogged(&db, &blob);
+
+        let commit_id = CommitId::from(Hash::hash_bytes(b"unlogged"));
+        db.commit(&repo, &commit_id)
+            .expect("Committing should succeed");
+        let clone = db.try_clone(&repo).expect("Cloning should succeed");
+        drop(db);
+
+        assert_unlogged_writes(&clone, &blob);
+
+        let read_only = ReadOnlyPersistenceLayer::checkout_read_only(&repo, &commit_id)
+            .expect("Checking out read-only should succeed");
+        assert_unlogged_writes(&read_only, &blob);
+
+        let checked_out =
+            PersistenceLayer::checkout(&repo, &commit_id).expect("Checking out should succeed");
+        assert_unlogged_writes(&checked_out, &blob);
+
+        // The same holds for a database opened from a checkpoint.
+        checked_out
+            .set(b"later", b"value")
+            .expect("Setting should succeed");
+        let clone = checked_out
+            .try_clone(&repo)
+            .expect("Cloning should succeed");
+        drop(checked_out);
+
+        assert_unlogged_writes(&clone, &blob);
+        let later = clone.get(b"later").expect("The key should be set");
+        assert_eq!(later.as_ref(), b"value");
+    }
+
+    #[test]
+    fn test_closing_a_working_database_does_not_flush() {
+        let (_keepalive, repo) = setup_repo();
+
+        let mut new = PersistenceLayer::new(&repo).expect("Creating a database should succeed");
+        new.set(b"key", b"value").expect("Setting should succeed");
+
+        // Cloning flushes the source, and both then hold a write that is in no file.
+        let mut clone = new.try_clone(&repo).expect("Cloning should succeed");
+        new.set(b"new", b"value").expect("Setting should succeed");
+        clone
+            .set(b"clone", b"value")
+            .expect("Setting should succeed");
+
+        for db in [&mut new, &mut clone] {
+            let path = checkpoint_db_path(db);
+            let tables = files_with_extension(&path, "sst");
+            assert_eq!(tables.len(), 1);
+
+            drop(db.db.instance.take().expect("The database should be open"));
+            assert_eq!(files_with_extension(&path, "sst"), tables);
         }
     }
 

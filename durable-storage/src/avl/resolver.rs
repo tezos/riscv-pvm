@@ -306,6 +306,11 @@ impl LazyNodeId {
             cache: OnceLock::new(),
         }
     }
+
+    /// The node, if it is loaded.
+    pub(crate) fn loaded(&self) -> Option<&Node<LazyTreeId, LazyDataId, Normal>> {
+        self.0.inner.get().map(Arc::as_ref)
+    }
 }
 
 impl From<Node<LazyTreeId, LazyDataId, Normal>> for LazyNodeId {
@@ -537,6 +542,14 @@ impl LazyTreeId {
             inner: OnceLock::new(),
         }
     }
+
+    /// The tree, if its hash is not known without folding it.
+    pub(crate) fn unhashed(&self) -> Option<&Tree<LazyNodeId>> {
+        match self.0.hash {
+            Some(_) => None,
+            None => self.0.inner.get(),
+        }
+    }
 }
 
 impl From<Hash> for LazyTreeId {
@@ -562,14 +575,17 @@ impl Default for LazyTreeId {
 
 impl Foldable<HashFold> for LazyTreeId {
     fn fold(&self, _builder: HashFold) -> <HashFold as Fold>::Folded {
-        if let Some(tree) = self.0.inner.get() {
-            return tree.hash();
+        // Mutable resolution clears the hash, so one that is still set is the hash of the tree
+        // held, loaded or not.
+        if let Some(hash) = self.0.hash() {
+            return *hash;
         }
 
         self.0
+            .inner
+            .get()
+            .expect("Tree should be present when the hash is absent")
             .hash()
-            .cloned()
-            .expect("ID should be present when tree is absent")
     }
 }
 
@@ -1442,25 +1458,22 @@ mod tests {
             })
         }
 
-        fn node_set(
+        fn node_store(
             &self,
             key: impl AsRef<[u8]>,
             data: impl AsRef<[u8]>,
             children: impl IntoIterator<Item = Hash>,
+            seq: crate::journal::Seq,
         ) -> Result<(), OperationalError> {
-            self.inner.node_set(key, data, children)
+            self.inner.node_store(key, data, children, seq)
+        }
+
+        fn node_flush(&self) -> Result<(), OperationalError> {
+            self.inner.node_flush()
         }
 
         fn node_delete(&self, key: impl AsRef<[u8]>) -> Result<(), OperationalError> {
             self.inner.node_delete(key)
-        }
-
-        fn node_written_at(
-            &self,
-            seq: crate::journal::Seq,
-            key: impl AsRef<[u8]>,
-        ) -> Result<(), OperationalError> {
-            self.inner.node_written_at(seq, key)
         }
 
         fn blob_set(
