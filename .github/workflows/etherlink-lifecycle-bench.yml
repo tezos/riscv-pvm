@@ -1,0 +1,124 @@
+name: Etherlink Lifecycle Benchmark
+
+on:
+  # Trigger this workflow on PRs. A pull request touching nothing but prose cannot move the
+  # figures, and this is not a required check, so skipping it there is safe.
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+      - labeled
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+
+  # Trigger this workflow on pushes to these branches
+  push:
+    branches: [main]
+
+  workflow_dispatch:
+
+# Only one job may reserve the reference machine at a time, so the group is shared with the
+# Benchmark workflow.
+concurrency:
+  group: reference-machine
+  cancel-in-progress: false
+
+jobs:
+  # Reports the block timings and the throughput of the Etherlink lifecycle benchmark, for blocks
+  # of 10,000 transfers between accounts drawn uniformly and skewed. Timings are only comparable
+  # on one machine, so the runs happen on the reference machine.
+  etherlink-lifecycle-benchmark:
+    name: Etherlink Lifecycle Benchmark
+    runs-on: ubuntu-latest
+
+    # Drafts and Dependabot's pull requests are skipped, unless the 'benchmark-trigger' label is
+    # added to them. Pull requests from forks get no secrets, so they cannot reach the reference
+    # machine.
+    if: >-
+      github.event_name != 'pull_request' || (
+        github.event.pull_request.head.repo.full_name == github.repository && (
+          github.event.action == 'labeled' && github.event.label.name == 'benchmark-trigger' ||
+          github.event.action != 'labeled' &&
+          github.event.pull_request.draft == false &&
+          github.event.pull_request.user.login != 'dependabot[bot]'
+        )
+      )
+
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Configure SSH
+        uses: webfactory/ssh-agent@v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.BENCH_SSH_KEY }}
+
+      - name: Configure SSH's known hosts
+        run: echo "${{ secrets.BENCH_KNOWN_HOSTS }}" >> ~/.ssh/known_hosts
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Run the Etherlink lifecycle benchmark
+        run: |
+          script=etherlink-bench-${{ github.run_id }}.sh
+
+          scp scripts/ci-etherlink-lifecycle-bench.sh ${{ secrets.BENCH_HOST }}:$script
+
+          # The benchmark reports on stderr and 'bench-metrics --markdown' writes the table on
+          # stdout, so keeping the two apart separates the headline figures from their detail
+          # without parsing either.
+          ssh ${{ secrets.BENCH_HOST }} ./$script -r "${{ github.ref }}" \
+            > metrics.md 2> report.txt || status=$?
+
+          # The report is the log for this job, whether the run succeeded or not.
+          cat report.txt
+
+          # Delete the benchmark script if the job succeeded, otherwise keep it for investigation
+          if [[ -z "$status" ]]; then
+            ssh ${{ secrets.BENCH_HOST }} rm ./$script
+          fi
+
+          exit "${status:-0}"
+
+      - name: Compose the report
+        run: |
+          {
+            echo "### Etherlink lifecycle benchmark"
+            echo
+            cat metrics.md
+            echo
+            echo '```'
+            cat report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # The full report is too long for a comment, so the comment links to it instead.
+          {
+            echo "Etherlink lifecycle benchmark for revision ${{ github.sha }}, with blocks of 10,000"
+            echo "transfers. Timings are means over the measured blocks; the page cache is dropped"
+            echo "before each run."
+            echo
+            cat metrics.md
+            echo
+            echo "The [full report](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) has the detail of each run. Compare these figures with"
+            echo "those of the [default branch](${{ github.server_url }}/${{ github.repository }}/actions/workflows/etherlink-lifecycle-bench.yml?query=branch%3Amain)."
+          } > pr-comment.md
+
+      - name: Comment metrics on PR
+        if: github.event_name == 'pull_request'
+        uses: thollander/actions-comment-pull-request@v3.0.1
+        with:
+          file-path: pr-comment.md
+          comment-tag: etherlink-lifecycle-bench
+
+      # Remove the label even on failure, so that adding it again triggers a new run
+      - name: Remove PR label
+        if: always() && github.event.action == 'labeled'
+        uses: actions-ecosystem/action-remove-labels@v1.3.0
+        with:
+          labels: benchmark-trigger
