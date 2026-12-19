@@ -56,3 +56,5 @@ pub mod test_helpers;
 pub use merkle_worker::CommittedRoot;
 pub use merkle_worker::MerkleHandle;
 pub use merkle_worker::MerkleWorker;
+#[cfg(test_utils)]
+pub use merkle_worker::stats as merkle_stats;

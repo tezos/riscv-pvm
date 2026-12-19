@@ -6,8 +6,10 @@
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
+use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 use bincode::Decode;
@@ -26,6 +28,7 @@ use octez_riscv_data::merkle_proof::DeserialiserNode;
 use octez_riscv_data::merkle_proof::FromProof;
 use octez_riscv_data::mode::Mode;
 use octez_riscv_data::mode::Normal;
+use octez_riscv_data::mode::Prove;
 use octez_riscv_data::serialisation::deserialise;
 use octez_riscv_data::serialisation::serialise;
 use perfect_derive::perfect_derive;
@@ -34,6 +37,7 @@ use super::key::NodeKey;
 use super::key::NodeKeyMode;
 use super::resolver::DataResolver;
 use super::resolver::LazyDataId;
+use super::resolver::LazyNodeId;
 use super::resolver::LazyTreeId;
 use super::resolver::ProveNode;
 use super::resolver::TreeResolver;
@@ -118,6 +122,35 @@ impl Clone for StoredIn {
     }
 }
 
+/// The hashes of the balance factors `-2..=2`, the ones a node of a valid AVL tree can hold.
+static BALANCE_FACTOR_HASHES: LazyLock<[Hash; 5]> = LazyLock::new(|| {
+    [-2, -1, 0, 1, 2]
+        .map(|balance_factor| Hash::from_foldable(&Atom::<i8, Normal>::new(balance_factor)))
+});
+
+/// A balance factor of a [`Node`], hashed as [`Node::hash`] needs it.
+pub(crate) trait HashBalanceFactor {
+    /// The hash folding the balance factor with [`HashFold`] produces.
+    fn balance_factor_hash(&self) -> Hash;
+}
+
+impl HashBalanceFactor for Atom<i8, Normal> {
+    fn balance_factor_hash(&self) -> Hash {
+        self.read()
+            .checked_add(2)
+            .and_then(|index| BALANCE_FACTOR_HASHES.get(usize::try_from(index).ok()?))
+            .copied()
+            .unwrap_or_else(|| Hash::from_foldable(self))
+    }
+}
+
+impl HashBalanceFactor for Atom<i8, Prove<'_>> {
+    /// Folds the balance factor: reading it to look its hash up would put it in the proof.
+    fn balance_factor_hash(&self) -> Hash {
+        Hash::from_foldable(self)
+    }
+}
+
 /// A node that supports rebalancing and Merklisation.
 #[perfect_derive(Clone, Default, Debug)]
 pub struct Node<TreeId, DataId, M: Mode> {
@@ -136,6 +169,9 @@ pub struct Node<TreeId, DataId, M: Mode> {
     ///
     /// An uninitialised hash is a hash that has not been set or has been dirtied.
     hash: OnceLock<Hash>,
+
+    /// A memo of the hash of `key`. The key of a node never changes, so neither does this.
+    key_hash: OnceLock<Hash>,
 
     /// Which store this node's body has already been written to, if any.
     ///
@@ -163,6 +199,7 @@ impl Node<LazyTreeId, LazyDataId, Normal> {
             left: self.left.into_proof(),
             right: self.right.into_proof(),
             hash: self.hash.clone(),
+            key_hash: OnceLock::new(),
             stored_in: StoredIn::default(),
         })
     }
@@ -182,6 +219,7 @@ impl Node<LazyTreeId, LazyDataId, Normal> {
             left,
             right,
             hash: OnceLock::new(),
+            key_hash: OnceLock::new(),
             stored_in: StoredIn::default(),
         }
     }
@@ -189,9 +227,100 @@ impl Node<LazyTreeId, LazyDataId, Normal> {
     /// Resolve the data field on a lazy node.
     pub(crate) fn resolve_data(
         &self,
-        resolver: &impl AvlResolver<super::resolver::LazyNodeId, LazyDataId, LazyTreeId, Normal>,
+        resolver: &impl AvlResolver<LazyNodeId, LazyDataId, LazyTreeId, Normal>,
     ) -> Result<&Bytes<Normal>, OperationalError> {
         resolver.resolve_bytes(&self.data, self.key.as_ref())
+    }
+
+    /// Hash the nodes of this subtree that have no cached hash, on several threads.
+    ///
+    /// Where both children need hashing, one is hashed on a thread taken from `threads`, at most
+    /// `fan_out` times on any path. What is left is folded on the calling thread.
+    fn hash_in_parallel(&self, fan_out: usize, threads: &HashThreads) {
+        if self.hash.get().is_some() {
+            return;
+        }
+
+        if fan_out > 0 {
+            match (unhashed_root(&self.left), unhashed_root(&self.right)) {
+                (Some(left), Some(right)) => {
+                    if let Some(thread) = threads.take() {
+                        std::thread::scope(|scope| {
+                            scope.spawn(move || {
+                                let _thread = thread;
+                                left.hash_in_parallel(fan_out - 1, threads);
+                            });
+                            right.hash_in_parallel(fan_out - 1, threads);
+                        });
+                    }
+                }
+                (Some(child), None) | (None, Some(child)) => {
+                    child.hash_in_parallel(fan_out, threads);
+                }
+                (None, None) => {}
+            }
+        }
+
+        self.hash();
+    }
+}
+
+/// The root of `tree`, if it has no cached hash.
+///
+/// Only a loaded node can lack one, so finding it reads nothing from the store.
+fn unhashed_root(tree: &LazyTreeId) -> Option<&Node<LazyTreeId, LazyDataId, Normal>> {
+    tree.unhashed()?
+        .root()?
+        .loaded()
+        .filter(|node| node.hash.get().is_none())
+}
+
+/// Fill the hash caches of the nodes of `tree` that lack one, on several threads.
+///
+/// The caches hold what folding `tree` would compute, so its hash is unchanged. See
+/// [`Node::hash_in_parallel`] for `fan_out` and `threads`.
+pub(crate) fn hash_in_parallel(tree: &Tree<LazyNodeId>, fan_out: usize, threads: &HashThreads) {
+    if let Some(node) = tree.root().and_then(LazyNodeId::loaded) {
+        node.hash_in_parallel(fan_out, threads);
+    }
+}
+
+/// The threads [`hash_in_parallel`] may run at once besides its callers', for every tree hashed
+/// against the same budget.
+#[derive(Debug)]
+pub(crate) struct HashThreads(AtomicUsize);
+
+impl HashThreads {
+    /// A budget of `threads` threads.
+    pub(crate) const fn new(threads: usize) -> Self {
+        Self(AtomicUsize::new(threads))
+    }
+
+    /// Take a thread out of the budget until the result is dropped, if one is left.
+    fn take(&self) -> Option<HashThread<'_>> {
+        self.0
+            .fetch_update(
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+                |threads| threads.checked_sub(1),
+            )
+            .ok()
+            .map(|_| HashThread(self))
+    }
+
+    /// The threads left in the budget.
+    #[cfg(test)]
+    pub(crate) fn left(&self) -> usize {
+        self.0.load(AtomicOrdering::Relaxed)
+    }
+}
+
+/// A thread taken out of a [`HashThreads`] budget.
+struct HashThread<'budget>(&'budget HashThreads);
+
+impl Drop for HashThread<'_> {
+    fn drop(&mut self) {
+        self.0.0.fetch_add(1, AtomicOrdering::Relaxed);
     }
 }
 
@@ -299,6 +428,7 @@ impl<TreeId, DataId, M: AtomMode + NodeKeyMode> Node<TreeId, DataId, M> {
             left: TreeId::default(),
             right: TreeId::default(),
             hash: OnceLock::new(),
+            key_hash: OnceLock::new(),
             stored_in: StoredIn::default(),
         }
     }
@@ -326,6 +456,7 @@ impl<TreeId, DataId, M: AtomMode + NodeKeyMode> Node<TreeId, DataId, M> {
             left,
             right,
             hash: Default::default(),
+            key_hash: OnceLock::new(),
             stored_in: StoredIn::default(),
         };
 
@@ -336,14 +467,29 @@ impl<TreeId, DataId, M: AtomMode + NodeKeyMode> Node<TreeId, DataId, M> {
     ///
     /// If the hash has been cached, the memo is returned. Otherwise, the hash is calculated and
     /// cached.
+    ///
+    /// The hash is the one folding this node with [`HashFold`] produces: the hashes of its fields,
+    /// combined in the order they are folded in. The key's hash comes from its memo, so that only
+    /// the first hash of a node folds its key, and the balance factor's from
+    /// [`HashBalanceFactor`].
     pub(crate) fn hash(&self) -> &Hash
     where
-        Atom<i8, M>: Foldable<HashFold>,
+        Atom<i8, M>: HashBalanceFactor,
         NodeKey<M>: Foldable<HashFold>,
         DataId: Foldable<HashFold>,
         TreeId: Foldable<HashFold>,
     {
-        self.hash.get_or_init(|| Hash::from_foldable(self))
+        self.hash.get_or_init(|| {
+            let key_hash = self.key_hash.get_or_init(|| Hash::from_foldable(&self.key));
+
+            Hash::combine_hashes([
+                self.balance_factor.balance_factor_hash(),
+                *key_hash,
+                Hash::from_foldable(&self.data),
+                Hash::from_foldable(&self.left),
+                Hash::from_foldable(&self.right),
+            ])
+        })
     }
 
     /// The [`Atom`] holding the balance factor of this [`Node`].
@@ -1001,17 +1147,16 @@ where
 
         // The edges go down with the body, so that what refers to a node is known from the node's
         // own side and its liveness can be decided without traversing every root. An empty tree is
-        // never stored, so there is nothing to point at.
+        // never stored, so there is nothing to point at. The node is listed under the commit being
+        // made, so that a collection dropping that commit finds it without having to consider
+        // every other one in the store.
         let empty = Tree::<Hash>::empty_hash();
-        store.node_set(
+        store.node_store(
             tree_hash,
             bytes,
             children.into_iter().filter(|child| *child != empty),
+            options.commit_seq(),
         )?;
-
-        // Listed under the commit being made, so that a collection dropping that commit finds this
-        // node without having to consider every other one in the store.
-        store.node_written_at(options.commit_seq(), tree_hash)?;
 
         // Are we in charge of writing the value data to the KV store?
         if options.node_data() {
@@ -1109,9 +1254,12 @@ impl<TreeId: Loadable, DataId: DataLoadable> Loadable for Node<TreeId, DataId, N
             right,
             data,
         } = {
-            let bytes = store
-                .node_get(id)
-                .map_err(|error| missing_node(id, error))?;
+            #[cfg(test_utils)]
+            let start = std::time::Instant::now();
+            let bytes = store.node_get(id);
+            #[cfg(test_utils)]
+            crate::merkle_worker::stats::record_node_load(start.elapsed());
+            let bytes = bytes.map_err(|error| missing_node(id, error))?;
             deserialise(bytes.as_ref())?
         };
 
@@ -1120,6 +1268,9 @@ impl<TreeId: Loadable, DataId: DataLoadable> Loadable for Node<TreeId, DataId, N
         let data = DataId::load(data, &key, store)?;
 
         let key = NodeKey::new(key);
+
+        // Hashed by the thread that loads the node, so that the one that hashes it need not.
+        let key_hash = OnceLock::from(Hash::from_foldable(&key));
 
         let left = TreeId::load(left, store)?;
         let right = TreeId::load(right, store)?;
@@ -1137,6 +1288,7 @@ impl<TreeId: Loadable, DataId: DataLoadable> Loadable for Node<TreeId, DataId, N
             left,
             right,
             hash: OnceLock::new(),
+            key_hash,
             stored_in,
         })
     }
@@ -1266,5 +1418,134 @@ impl DataLoadable for LazyDataId {
         //
         // Deleting a key needs no value at all, so nothing here has to touch the store.
         Ok(LazyDataId::from(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::key::KEY_MAX_SIZE;
+    use crate::storage::in_memory::InMemoryKeyValueStore;
+
+    type LazyNode = Node<LazyTreeId, LazyDataId, Normal>;
+
+    /// The parts of a node whose value and children are held as hashes.
+    #[derive(Debug, Clone)]
+    struct Parts {
+        balance_factor: i8,
+        key: Key,
+        data: Hash,
+        left: Option<Hash>,
+        right: Option<Hash>,
+    }
+
+    impl Parts {
+        fn node(&self) -> LazyNode {
+            let tree = |hash: Option<Hash>| hash.map(LazyTreeId::from).unwrap_or_default();
+
+            Node::from_raw(
+                self.balance_factor,
+                self.key.clone(),
+                LazyDataId::from(self.data),
+                tree(self.left),
+                tree(self.right),
+            )
+        }
+    }
+
+    fn hash_strategy() -> impl Strategy<Value = Hash> {
+        any::<[u8; Hash::DIGEST_SIZE]>().prop_map(Hash::from)
+    }
+
+    fn parts_strategy() -> impl Strategy<Value = Parts> {
+        (
+            -2i8..=2,
+            proptest::collection::vec(any::<u8>(), 0..=KEY_MAX_SIZE),
+            hash_strategy(),
+            proptest::option::of(hash_strategy()),
+            proptest::option::of(hash_strategy()),
+        )
+            .prop_map(|(balance_factor, key, data, left, right)| Parts {
+                balance_factor,
+                key: Key::new(&key).expect("The key is at most KEY_MAX_SIZE long"),
+                data,
+                left,
+                right,
+            })
+    }
+
+    #[test]
+    fn balance_factor_hash_is_the_fold_of_the_balance_factor() {
+        for balance_factor in i8::MIN..=i8::MAX {
+            let atom = Atom::<i8, Normal>::new(balance_factor);
+            let hash = Hash::from_foldable(&atom);
+            assert_eq!(atom.balance_factor_hash(), hash);
+
+            if let Some(index) = usize::try_from(i16::from(balance_factor) + 2)
+                .ok()
+                .filter(|&index| index < BALANCE_FACTOR_HASHES.len())
+            {
+                assert_eq!(BALANCE_FACTOR_HASHES[index], hash);
+            }
+
+            let atom = atom.into_proof();
+            assert_eq!(atom.balance_factor_hash(), hash);
+            assert!(!atom.was_accessed());
+        }
+    }
+
+    proptest! {
+        /// Folding a node does not read the memo of its key's hash, so it says what
+        /// [`Node::hash`] must return whatever the memo holds.
+        #[test]
+        fn hash_is_the_fold_of_the_node(
+            parts in parts_strategy(),
+            balance_factor in -2i8..=2,
+            data in hash_strategy(),
+        ) {
+            let mut node = parts.node();
+            let key_hash = Hash::from_foldable(node.key());
+
+            prop_assert_eq!(node.key_hash.get(), None);
+            prop_assert_eq!(*node.hash(), Hash::from_foldable(&node));
+            prop_assert_eq!(node.key_hash.get(), Some(&key_hash));
+
+            // A change to the node drops its hash and keeps the memo.
+            *node.balance_factor_mut() = balance_factor;
+            node.data = LazyDataId::from(data);
+            prop_assert_eq!(node.hash.get(), None);
+            prop_assert_eq!(node.key_hash.get(), Some(&key_hash));
+            prop_assert_eq!(*node.hash(), Hash::from_foldable(&node));
+
+            // So does a copy of it.
+            let mut copy = node.clone();
+            prop_assert_eq!(copy.key_hash.get(), Some(&key_hash));
+            *copy.balance_factor_mut() = parts.balance_factor;
+            prop_assert_eq!(*copy.hash(), Hash::from_foldable(&copy));
+        }
+
+        /// A node read from a store has the memo of its key's hash from the start, and hashes to
+        /// what the node that was stored folds to.
+        #[test]
+        fn loaded_node_has_its_key_hash(parts in parts_strategy()) {
+            let node = parts.node();
+            let node_hash = Hash::from_foldable(&node);
+
+            let store = InMemoryKeyValueStore::init();
+            node.store(&store, &StoreOptions::default())
+                .expect("Storing the node should succeed");
+
+            let loaded = LazyNode::load(Tree::<Hash>::present_hash(node_hash), &store)
+                .expect("Loading the node should succeed");
+
+            prop_assert_eq!(
+                loaded.key_hash.get(),
+                Some(&Hash::from_foldable(loaded.key()))
+            );
+            prop_assert_eq!(*loaded.hash(), node_hash);
+            prop_assert_eq!(Hash::from_foldable(&loaded), node_hash);
+        }
     }
 }
