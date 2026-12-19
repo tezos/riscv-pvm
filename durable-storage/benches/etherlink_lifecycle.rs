@@ -62,8 +62,12 @@
 //!     commits is that of the committed state since the previous measurement, and the sizes are
 //!     those before its commit. They are measured only when no earlier commit is in flight, so
 //!     that measuring overlaps no flush.
-//!   - `async_then_full`: as `async`, except that the run's last commit is a Merkle commit with
-//!     [`Registry::commit`]. Its timed commit also waits for the commits still in flight.
+//!   - `partial`: the first commit is a Merkle commit and every later one a partial commit
+//!     ([`Registry::commit_partial`]). Checkouts are then all from that first commit, and
+//!     collections retain it as the base of the partial commits they target.
+//!   - `async_then_full`, `partial_then_full`: as `async` and `partial`, except that the run's last
+//!     commit is a Merkle commit with [`Registry::commit`]. Under `async_then_full`, its timed
+//!     commit also waits for the commits still in flight.
 //! - `GC_INTERVAL_BLOCKS`: collect garbage every this many blocks. `0` never collects. Must be a
 //!   multiple of `COMMIT_INTERVAL_BLOCKS`.
 //! - `GC_KEEP_COMMITS`: how many of the most recent commits a collection retains.
@@ -103,6 +107,7 @@
 //! [`Registry`]: octez_riscv_durable_storage::registry::Registry
 //! [`Registry::commit`]: octez_riscv_durable_storage::registry::Registry::commit
 //! [`Registry::commit_async`]: octez_riscv_durable_storage::registry::Registry::commit_async
+//! [`Registry::commit_partial`]: octez_riscv_durable_storage::registry::Registry::commit_partial
 
 mod erc20_trace;
 mod random;
@@ -116,8 +121,11 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
+use octez_riscv_data::hash::Hash;
 use octez_riscv_durable_storage::collect::Suspend;
 use octez_riscv_durable_storage::collect::collect_all;
 use octez_riscv_durable_storage::commit::CommitId;
@@ -226,7 +234,9 @@ const BALANCE_SIZE: usize = 32;
 enum CommitType {
     Full,
     Async,
+    Partial,
     AsyncThenFull,
+    PartialThenFull,
 }
 
 impl CommitType {
@@ -234,8 +244,12 @@ impl CommitType {
         match std::env::var(name).as_deref() {
             Ok("full") => CommitType::Full,
             Ok("async") => CommitType::Async,
+            Ok("partial") => CommitType::Partial,
             Ok("async_then_full") => CommitType::AsyncThenFull,
-            Ok(_) => panic!("{name} must be full, async or async_then_full"),
+            Ok("partial_then_full") => CommitType::PartialThenFull,
+            Ok(_) => {
+                panic!("{name} must be full, async, partial, async_then_full or partial_then_full")
+            }
             Err(_) => default,
         }
     }
@@ -244,6 +258,7 @@ impl CommitType {
     fn base(self) -> Self {
         match self {
             CommitType::AsyncThenFull => CommitType::Async,
+            CommitType::PartialThenFull => CommitType::Partial,
             commit_type => commit_type,
         }
     }
@@ -252,7 +267,10 @@ impl CommitType {
     ///
     /// [`Registry::commit`]: octez_riscv_durable_storage::registry::Registry::commit
     fn ends_full(self) -> bool {
-        self == CommitType::AsyncThenFull
+        matches!(
+            self,
+            CommitType::AsyncThenFull | CommitType::PartialThenFull
+        )
     }
 }
 
@@ -261,7 +279,9 @@ impl std::fmt::Display for CommitType {
         f.write_str(match self {
             CommitType::Full => "full",
             CommitType::Async => "async",
+            CommitType::Partial => "partial",
             CommitType::AsyncThenFull => "async_then_full",
+            CommitType::PartialThenFull => "partial_then_full",
         })
     }
 }
@@ -795,15 +815,21 @@ fn populate(repo: &DirectoryManager, config: &Config, workload: &Workload) -> Ma
     });
 
     Manifest {
+        format: STORAGE_FORMAT,
         shape: config.shape,
         commit_id,
         key_counts,
     }
 }
 
+/// The storage format of the prepopulated repository, bumped when an older one cannot be read.
+const STORAGE_FORMAT: u32 = 1;
+
 /// Describes the prepopulated repository kept in `ETHERLINK_BENCH_DIR`.
 #[derive(Serialize, Deserialize)]
 struct Manifest {
+    #[serde(default)]
+    format: u32,
     shape: Shape,
     commit_id: CommitId,
     key_counts: Vec<usize>,
@@ -820,6 +846,9 @@ fn prepopulated(bench_dir: &Path, config: &Config, workload: &Workload) -> Manif
         .and_then(|file| serde_json::from_reader::<_, Manifest>(file).ok());
     let shape = config.shape;
     let reason = match existing {
+        Some(manifest) if manifest.format != STORAGE_FORMAT => {
+            Some("it was built with an older storage format".to_owned())
+        }
         Some(manifest) if manifest.shape == shape && repo_dir.exists() => {
             eprintln!(
                 "Reusing the prepopulated repository at {}.",
@@ -1003,8 +1032,15 @@ struct Chain<'a> {
     repo: DirectoryManager,
     repo_dir: &'a Path,
     registry: Reg,
-    /// Most recent last, trimmed to `GC_KEEP_COMMITS` whenever garbage is collected.
+    /// Merkle and partial commits, most recent last, trimmed to `GC_KEEP_COMMITS` whenever garbage
+    /// is collected.
     recent_commits: VecDeque<CommitId>,
+    /// What checkouts start from.
+    last_merkle_commit: CommitId,
+    /// Whether the chain has made a commit of its own.
+    has_committed: bool,
+    /// Makes partial commit ids unique to the run.
+    partial_salt: u128,
     /// The Merkle commits started under `COMMIT_TYPE=async` and not yet collected, oldest first.
     pending: VecDeque<PendingCommit>,
     /// The committed state's size on disk, as last measured.
@@ -1074,8 +1110,8 @@ impl Chain<'_> {
         if interval > 0 && self.blocks_since_checkout >= interval {
             flush_wait = self.resolve_pending();
             let start = Instant::now();
-            let registry = Reg::checkout(self.repo.clone(), self.last_commit())
-                .expect("Checking out the last commit should succeed");
+            let registry = Reg::checkout(self.repo.clone(), self.last_merkle_commit)
+                .expect("Checking out the last Merkle commit should succeed");
             let checkout_time = start.elapsed();
             self.registry = registry;
             self.blocks_since_checkout = 0;
@@ -1092,7 +1128,10 @@ impl Chain<'_> {
         {
             CommitType::Full
         } else {
-            self.config.commit_type.base()
+            match self.config.commit_type.base() {
+                CommitType::Partial if !self.has_committed => CommitType::Full,
+                commit_type => commit_type,
+            }
         };
         // An asynchronous commit is measured before it starts and before storage access, while the
         // Merkle workers are idle, and only when no earlier commit is in flight, so that measuring
@@ -1172,11 +1211,20 @@ impl Chain<'_> {
                     // Earlier asynchronous commits precede this one.
                     self.resolve_pending();
                     self.recent_commits.push_back(commit_id);
+                    self.last_merkle_commit = commit_id;
                 }
-                CommitType::AsyncThenFull => {
+                CommitType::Partial => {
+                    let commit_id = self.partial_id();
+                    self.registry
+                        .commit_partial(commit_id)
+                        .expect("Committing partially should succeed");
+                    self.recent_commits.push_back(commit_id);
+                }
+                CommitType::AsyncThenFull | CommitType::PartialThenFull => {
                     unreachable!("A block commits with a base commit type")
                 }
             }
+            self.has_committed = true;
             start.elapsed()
         });
         let times = BlockTimes {
@@ -1198,6 +1246,10 @@ impl Chain<'_> {
         // A synchronous commit is measured after it completes, which leaves the Merkle workers idle.
         let commit = match times.commit {
             Some(commit) => {
+                let commit_label = match kind {
+                    CommitType::Partial => "partial commit",
+                    _ => "commit",
+                };
                 let sizes = if kind == CommitType::Async {
                     sizes_before
                 } else {
@@ -1213,8 +1265,8 @@ impl Chain<'_> {
                             "commit".to_owned()
                         };
                         format!(
-                            "commit {:.2} ms), {growth_label} {:+.2} MiB, committed {:.2} MiB, \
-                             working {:.2} MiB",
+                            "{commit_label} {:.2} ms), {growth_label} {:+.2} MiB, committed \
+                             {:.2} MiB, working {:.2} MiB",
                             millis(commit),
                             mib(growth),
                             mib(size as i64),
@@ -1222,7 +1274,7 @@ impl Chain<'_> {
                         )
                     }
                     None => format!(
-                        "commit {:.2} ms), {} pending, sizes not measured",
+                        "{commit_label} {:.2} ms), {} pending, sizes not measured",
                         millis(commit),
                         self.pending.len(),
                     ),
@@ -1371,6 +1423,7 @@ impl Chain<'_> {
             self.pending.pop_front();
             let commit_id = result.expect("Committing should succeed");
             self.recent_commits.push_back(commit_id);
+            self.last_merkle_commit = commit_id;
         }
     }
 
@@ -1380,15 +1433,17 @@ impl Chain<'_> {
         while let Some(pending) = self.pending.pop_front() {
             let commit_id = pending.wait().expect("Committing should succeed");
             self.recent_commits.push_back(commit_id);
+            self.last_merkle_commit = commit_id;
         }
         start.elapsed()
     }
 
-    fn last_commit(&self) -> CommitId {
-        *self
-            .recent_commits
-            .back()
-            .expect("There is always at least one commit")
+    /// The id of the current block's partial commit.
+    fn partial_id(&self) -> CommitId {
+        let mut bytes = Vec::with_capacity(24);
+        bytes.extend_from_slice(&self.partial_salt.to_le_bytes());
+        bytes.extend_from_slice(&(self.block_number as u64).to_le_bytes());
+        CommitId::from(Hash::hash_bytes(&bytes))
     }
 
     /// Bytes `dir` occupies on disk, counting hard-linked files once.
@@ -1657,6 +1712,12 @@ fn main() {
         repo_dir: &run_dir,
         registry,
         recent_commits: VecDeque::from([manifest.commit_id]),
+        last_merkle_commit: manifest.commit_id,
+        has_committed: false,
+        partial_salt: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("System time should be after the epoch")
+            .as_nanos(),
         pending: VecDeque::new(),
         last_committed_size: 0,
         final_flush_wait: Duration::ZERO,
