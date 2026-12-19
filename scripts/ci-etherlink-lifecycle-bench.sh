@@ -28,6 +28,10 @@ fi
 # during the benchmark runs
 sudo renice -20 -p $$ >/dev/null
 
+# Each asynchronous commit still in flight keeps several RocksDB instances open, and the commits of
+# a run can fall dozens behind, which exceeds the usual soft limit of 1024 open files
+ulimit -n "$(ulimit -Hn)"
+
 # We need to source the Nix environment to gain access to our favourite tools
 . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
 

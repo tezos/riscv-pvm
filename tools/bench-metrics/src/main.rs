@@ -68,6 +68,26 @@ enum Command {
     },
 }
 
+/// How the blocks of a run of the Etherlink lifecycle benchmark commit.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CommitType {
+    Full,
+    Async,
+    AsyncThenFull,
+}
+
+impl CommitType {
+    /// The name of the commit type, as `COMMIT_TYPE` gives it.
+    fn name(self) -> &'static str {
+        match self {
+            CommitType::Full => "full",
+            CommitType::Async => "async",
+            CommitType::AsyncThenFull => "async_then_full",
+        }
+    }
+}
+
 /// The summary of one run of the Etherlink lifecycle benchmark.
 #[derive(Debug, Deserialize)]
 struct EtherlinkRun {
@@ -75,6 +95,7 @@ struct EtherlinkRun {
 
     /// `None` when the accounts were drawn uniformly, which is what an exponent of zero does too.
     zipf_exponent: Option<f64>,
+    commit_type: CommitType,
     storage_access_critical_ms: f64,
     storage_access_catch_up_ms: f64,
     hashing_ms: f64,
@@ -83,6 +104,13 @@ struct EtherlinkRun {
     commit_ms: Option<f64>,
     end_of_block_ms: f64,
     block_ms: f64,
+
+    /// Waiting for the pending commits at the end of the run. `None` unless the commits flush in
+    /// the background.
+    #[serde(default)]
+    final_flush_wait_ms: Option<f64>,
+
+    /// Over the measured blocks and the final flush wait.
     transactions_per_second: f64,
 }
 
@@ -125,7 +153,7 @@ fn main() -> Result<()> {
 
             // One row per run reads better than one per metric: the runs are what is compared.
             if cli.markdown {
-                println!("{}", markdown::etherlink_table(&runs));
+                println!("{}", markdown::etherlink_tables(&runs));
                 return Ok(());
             }
 
@@ -179,6 +207,7 @@ fn etherlink_gauges(runs: &[EtherlinkRun], shape: &str) -> Vec<Gauge> {
             format!("shape:{shape}"),
             format!("transactions_per_block:{}", run.transactions_per_block),
             format!("zipf_exponent:{}", run.zipf_exponent.unwrap_or_default()),
+            format!("commit_type:{}", run.commit_type.name()),
         ];
 
         let timings = [
@@ -194,6 +223,7 @@ fn etherlink_gauges(runs: &[EtherlinkRun], shape: &str) -> Vec<Gauge> {
             ("commit", run.commit_ms),
             ("end_of_block", Some(run.end_of_block_ms)),
             ("block", Some(run.block_ms)),
+            ("final_flush_wait", run.final_flush_wait_ms),
         ];
 
         for (name, value) in timings {
