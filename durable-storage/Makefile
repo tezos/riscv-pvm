@@ -121,9 +121,9 @@ space-metrics-long: build-gc-space
 
 # Block timings and throughput of the Etherlink lifecycle benchmark, for blocks of 10,000 transfers
 # between accounts drawn uniformly (Zipf exponent 0) and skewed (0.7), with full commits, and
-# asynchronous and partial ones ending in a full commit. Intended to be driven by
-# scripts/ci-etherlink-lifecycle-bench.sh on the reference machine: timings measured anywhere else
-# are noise.
+# asynchronous and partial ones ending in a full commit. The safe roots are backed up with
+# `backup_database`. Intended to be driven by scripts/ci-etherlink-lifecycle-bench.sh on the
+# reference machine: timings measured anywhere else are noise.
 #
 # The first run measures no blocks. It builds the prepopulated repository if it is not there yet,
 # so that building it happens before the page cache is dropped rather than within a measured run.
@@ -134,7 +134,8 @@ etherlink-lifecycle-metrics:
 		for zipf in 0 0.7; do \
 			$(DROP_PAGE_CACHE) || exit 1; \
 			PAGE_CACHE_DROPPED=1 TRANSACTIONS_PER_BLOCK=10000 ZIPF_EXPONENT=$$zipf \
-				COMMIT_TYPE=$$commit_type JSON_OUT=$(ETHERLINK_SAMPLES) $(ETHERLINK_BENCH) || exit 1; \
+				COMMIT_TYPE=$$commit_type BACKUP_MODE=snapshot \
+				JSON_OUT=$(ETHERLINK_SAMPLES) $(ETHERLINK_BENCH) || exit 1; \
 		done; \
 	done
 	@cargo run -p bench-metrics -- $(MARKDOWN) etherlink-lifecycle $(ETHERLINK_SAMPLES)
