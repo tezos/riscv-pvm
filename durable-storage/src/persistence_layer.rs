@@ -29,7 +29,6 @@
 
 #![cfg(rocksdb)]
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -574,13 +573,21 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, OperationalError> {
 }
 
 /// Which column family of a working database a key is in.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Column {
     Values,
     Blobs,
 }
 
 impl Column {
+    fn from_tag(tag: u8) -> Self {
+        if tag == Column::Values as u8 {
+            Column::Values
+        } else {
+            Column::Blobs
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Column::Values => KV_CF,
@@ -589,65 +596,158 @@ impl Column {
     }
 }
 
-/// The keys written to a store since a backup of it was taken.
+/// Keys in the order they were recorded, some of them more than once.
+///
+/// Recording a key only appends it, as that is done for every write to a store that has a backup.
+/// Telling the keys apart is left to reading them, which is rare.
 #[derive(Debug, Default)]
-struct WrittenKeys {
-    values: HashSet<Box<[u8]>>,
-    blobs: HashSet<Box<[u8]>>,
+struct KeyLog {
+    /// For each key: its column, its length, then the key.
+    bytes: Vec<u8>,
 }
 
-impl WrittenKeys {
-    fn insert(&mut self, column: Column, key: &[u8]) {
-        let keys = match column {
-            Column::Values => &mut self.values,
-            Column::Blobs => &mut self.blobs,
-        };
+impl KeyLog {
+    fn push(&mut self, column: Column, key: &[u8]) {
+        self.bytes.push(column as u8);
+        self.bytes.extend_from_slice(&key.len().to_ne_bytes());
+        self.bytes.extend_from_slice(key);
+    }
 
-        if !keys.contains(key) {
-            keys.insert(key.into());
+    /// The keys recorded from `start` on, each with where it is in the log.
+    fn entries(&self, start: usize) -> impl Iterator<Item = (usize, Column, &[u8])> {
+        let mut at = start;
+
+        std::iter::from_fn(move || {
+            let (tag, rest) = self.bytes.get(at..)?.split_first()?;
+            let (length, rest) = rest.split_first_chunk()?;
+            let key = rest.get(..usize::from_ne_bytes(*length))?;
+
+            let entry = (at, Column::from_tag(*tag), key);
+            at += 1 + length.len() + key.len();
+            Some(entry)
+        })
+    }
+
+    /// The keys recorded from `start` on, each once.
+    fn distinct(&self, start: usize) -> Vec<(Column, &[u8])> {
+        let mut keys: Vec<_> = self
+            .entries(start)
+            .map(|(_, column, key)| (column, key))
+            .collect();
+
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+}
+
+/// What a store knows a backup taken of it as.
+type BackupId = u64;
+
+/// The keys a store has written since the backups that still read it were taken.
+#[derive(Debug, Default)]
+struct Recorded {
+    /// Empty while there is no such backup.
+    log: KeyLog,
+
+    /// The size of `log` past which its repeated keys are dropped, so that under a long-lived
+    /// backup it grows with the keys written rather than with the writes.
+    compact_past: usize,
+
+    /// Each backup, with where the keys written since it was taken start in `log`.
+    backups: Vec<(BackupId, usize)>,
+
+    next_id: BackupId,
+}
+
+impl Recorded {
+    /// The size below which repeated keys are not worth dropping.
+    const MIN_COMPACTION_SIZE: usize = 16 << 20;
+
+    /// Record that `key` is about to be written.
+    fn record(&mut self, column: Column, key: &[u8]) {
+        if self.backups.is_empty() {
+            return;
+        }
+
+        self.log.push(column, key);
+
+        if self.log.bytes.len() > self.compact_past.max(Self::MIN_COMPACTION_SIZE) {
+            self.compact();
         }
     }
 
-    fn extend(&mut self, other: &WrittenKeys) {
-        self.values.extend(other.values.iter().cloned());
-        self.blobs.extend(other.blobs.iter().cloned());
+    /// Start recording for a backup taken now.
+    fn add_backup(&mut self) -> BackupId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.backups.push((id, self.log.bytes.len()));
+        id
     }
 
-    fn clear(&mut self) {
-        self.values.clear();
-        self.blobs.clear();
-    }
-}
+    /// Stop recording for a backup. Returns whether any is left.
+    fn remove_backup(&mut self, id: BackupId) -> bool {
+        self.backups.retain(|(backup, _)| *backup != id);
 
-/// What a store and a backup taken of it share.
-#[derive(Debug)]
-struct BackupTracking {
-    /// `None` once the backup no longer reads through its source: it was given a database of its
-    /// own, or was dropped.
-    written: Mutex<Option<WrittenKeys>>,
-}
+        if self.backups.is_empty() {
+            self.compact_past = 0;
 
-impl BackupTracking {
-    /// Record that `key` is about to be written. Returns whether the backup still needs to know.
-    ///
-    /// A backup whose lock is poisoned does not: it can no longer be restored or given a database.
-    fn record(&self, column: Column, key: &[u8]) -> bool {
-        let Ok(mut written) = self.written.lock() else {
-            return false;
-        };
-
-        match written.as_mut() {
-            Some(written) => {
-                written.insert(column, key);
-                true
+            // The buffer is kept for the next backup, unless it is large.
+            if self.log.bytes.capacity() > Self::MIN_COMPACTION_SIZE {
+                self.log.bytes = Vec::new();
+            } else {
+                self.log.bytes.clear();
             }
-            None => false,
+        }
+
+        !self.backups.is_empty()
+    }
+
+    /// The keys written since a backup was taken, each once. `None` if it is not recorded for.
+    fn written_since(&self, id: BackupId) -> Option<Vec<(Column, &[u8])>> {
+        let (_, start) = self.backups.iter().find(|(backup, _)| *backup == id)?;
+        Some(self.log.distinct(*start))
+    }
+
+    /// Note that the store holds what a backup does again.
+    fn restored(&mut self, id: BackupId) {
+        let end = self.log.bytes.len();
+
+        for (backup, start) in &mut self.backups {
+            if *backup == id {
+                *start = end;
+            }
         }
     }
 
-    /// Whether the backup still reads through its source.
-    fn is_live(&self) -> bool {
-        self.written.lock().is_ok_and(|written| written.is_some())
+    /// Keep only the last record of each key, which is the one every backup that needs the key
+    /// has in its part of the log.
+    fn compact(&mut self) {
+        let end = self.log.bytes.len();
+        let floor = self.backups.iter().map(|(_, start)| *start).min();
+        let floor = floor.unwrap_or(end);
+
+        let mut last = std::collections::HashMap::new();
+        for (at, column, key) in self.log.entries(floor) {
+            last.insert((column, key), at);
+        }
+
+        let mut compacted = KeyLog::default();
+        let mut moved = Vec::new();
+        for (at, column, key) in self.log.entries(floor) {
+            if last[&(column, key)] == at {
+                moved.push((at, compacted.bytes.len()));
+                compacted.push(column, key);
+            }
+        }
+
+        for (_, start) in &mut self.backups {
+            let kept = moved.partition_point(|(at, _)| *at < *start);
+            *start = moved.get(kept).map_or(compacted.bytes.len(), |(_, to)| *to);
+        }
+
+        self.compact_past = 2 * compacted.bytes.len();
+        self.log = compacted;
     }
 }
 
@@ -704,7 +804,7 @@ struct BackupOf {
     /// `None` once the backup has a database of its own.
     source: RwLock<Option<Source>>,
 
-    tracking: Arc<BackupTracking>,
+    id: BackupId,
 }
 
 impl BackupOf {
@@ -741,19 +841,21 @@ impl BackupOf {
             .source
             .write()
             .map_err(|_| OperationalError::LockPoisoned)?;
-        let mut written = lock(&self.tracking.written)?;
 
         let Some(from) = source.as_ref() else {
             return open_checkpoint(path);
         };
         let source_db = from.layer.db()?;
 
+        // Held throughout, so that the source writes nothing between the checkpoint and the undo.
+        let mut recorded = lock(&from.layer.recorded)?;
+
         let materialised = (|| {
             checkpoint_to(source_db, path)?;
             let db = open_checkpoint(path)?;
 
-            if let Some(written) = written.as_ref() {
-                undo_writes(source_db, &from.snapshot, written, &db)?;
+            if let Some(written) = recorded.written_since(self.id) {
+                undo_writes(source_db, &from.snapshot, &written, &db)?;
             }
 
             Ok(db)
@@ -761,7 +863,8 @@ impl BackupOf {
 
         match materialised {
             Ok(db) => {
-                *written = None;
+                from.layer.forget_backup(&mut recorded, self.id);
+                drop(recorded);
                 *source = None;
                 Ok(db)
             }
@@ -777,12 +880,22 @@ impl BackupOf {
 
 impl Drop for BackupOf {
     fn drop(&mut self) {
-        // Stops the source recording. A poisoned lock still holds a consistent value.
-        *self
-            .tracking
-            .written
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        use std::sync::PoisonError;
+
+        // A poisoned lock still holds a consistent value.
+        let source = self
+            .source
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(source) = source.as_ref() {
+            let mut recorded = source
+                .layer
+                .recorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            source.layer.forget_backup(&mut recorded, self.id);
+        }
     }
 }
 
@@ -805,40 +918,33 @@ impl AsRef<[u8]> for Value<'_> {
 fn undo_writes(
     source: &rocksdb::DB,
     snapshot: &SourceSnapshot,
-    written: &WrittenKeys,
+    written: &[(Column, impl AsRef<[u8]>)],
     target: &rocksdb::DB,
 ) -> Result<(), OperationalError> {
     let options = snapshot.read_options();
-    let get_failed = |column: Column, key: &[u8], error| OperationalError::GetFailed {
-        column: column.name().to_owned(),
-        key: key.to_owned(),
-        error,
-    };
-
-    let mut batch = rocksdb::WriteBatch::default();
-
-    for key in &written.values {
-        let value = source
-            .get_pinned_opt(key, &options)
-            .map_err(|error| get_failed(Column::Values, key, error))?;
-
-        match value {
-            Some(value) => batch.put(key, value),
-            None => batch.delete(key),
-        }
-    }
-
     let source_blobs = blob_cf_of(source);
     let target_blobs = blob_cf_of(target);
 
-    for key in &written.blobs {
-        let value = source
-            .get_pinned_cf_opt(source_blobs, key, &options)
-            .map_err(|error| get_failed(Column::Blobs, key, error))?;
+    let mut batch = rocksdb::WriteBatch::default();
 
-        match value {
-            Some(value) => batch.put_cf(target_blobs, key, value),
-            None => batch.delete_cf(target_blobs, key),
+    for (column, key) in written {
+        let key = key.as_ref();
+
+        let value = match column {
+            Column::Values => source.get_pinned_opt(key, &options),
+            Column::Blobs => source.get_pinned_cf_opt(source_blobs, key, &options),
+        }
+        .map_err(|error| OperationalError::GetFailed {
+            column: column.name().to_owned(),
+            key: key.to_owned(),
+            error,
+        })?;
+
+        match (column, value) {
+            (Column::Values, Some(value)) => batch.put(key, value),
+            (Column::Values, None) => batch.delete(key),
+            (Column::Blobs, Some(value)) => batch.put_cf(target_blobs, key, value),
+            (Column::Blobs, None) => batch.delete_cf(target_blobs, key),
         }
     }
 
@@ -876,10 +982,10 @@ pub struct PersistenceLayer {
     /// Set if this is a backup of another layer. See [`BackupOf`].
     backup_of: Option<BackupOf>,
 
-    /// The backups taken of this layer that it records its writes for.
-    backed_up: Mutex<Vec<Arc<BackupTracking>>>,
+    /// The keys written since the backups of this layer that still read it were taken.
+    recorded: Mutex<Recorded>,
 
-    /// Whether `backed_up` may hold any, so that a write need not lock it to find out.
+    /// Whether there is such a backup, so that a write need not lock `recorded` to find out.
     recording: AtomicBool,
 }
 
@@ -891,7 +997,7 @@ impl PersistenceLayer {
             _tempdir: tempdir,
             merkle: repo.merkle_store().clone(),
             backup_of: None,
-            backed_up: Mutex::new(Vec::new()),
+            recorded: Mutex::new(Recorded::default()),
             recording: AtomicBool::new(false),
         }
     }
@@ -945,21 +1051,20 @@ impl PersistenceLayer {
         Ok(Value::Pinned(value))
     }
 
-    /// Record that `key` is about to be written, for the backups of this layer that need to know.
+    /// Record that `key` is about to be written, if this layer has a backup that reads it.
     fn record_write(&self, column: Column, key: &[u8]) -> Result<(), OperationalError> {
-        if !self.recording.load(Ordering::Acquire) {
-            return Ok(());
-        }
-
-        let mut backed_up = lock(&self.backed_up)?;
-
-        backed_up.retain(|tracking| tracking.record(column, key));
-
-        if backed_up.is_empty() {
-            self.recording.store(false, Ordering::Release);
+        if self.recording.load(Ordering::Acquire) {
+            lock(&self.recorded)?.record(column, key);
         }
 
         Ok(())
+    }
+
+    /// Stop recording for the backup `id`, which no longer reads this layer.
+    fn forget_backup(&self, recorded: &mut Recorded, id: BackupId) {
+        if !recorded.remove_backup(id) {
+            self.recording.store(false, Ordering::Release);
+        }
     }
 
     fn blob_cf(&self) -> Result<&rocksdb::ColumnFamily, OperationalError> {
@@ -1088,13 +1193,8 @@ impl WriteableKeyValueStore for PersistenceLayer {
         let tempdir = repo.temp_database_dir()?;
         let path = tempdir.path().join("checkpoint");
 
-        let tracking = Arc::new(BackupTracking {
-            written: Mutex::new(Some(WrittenKeys::default())),
-        });
-
-        let mut backed_up = lock(&this.backed_up)?;
-        backed_up.retain(|tracking| tracking.is_live());
-        backed_up.push(tracking.clone());
+        let mut recorded = lock(&this.recorded)?;
+        let id = recorded.add_backup();
         this.recording.store(true, Ordering::Release);
 
         // SAFETY: The backup holds `this`, which owns `db`: the instance of a `LazyDb` stays in
@@ -1111,9 +1211,9 @@ impl WriteableKeyValueStore for PersistenceLayer {
                     snapshot,
                     layer: this.clone(),
                 })),
-                tracking,
+                id,
             }),
-            backed_up: Mutex::new(Vec::new()),
+            recorded: Mutex::new(Recorded::default()),
             recording: AtomicBool::new(false),
         })
     }
@@ -1137,30 +1237,27 @@ impl WriteableKeyValueStore for PersistenceLayer {
 
         let prepared = prepare()?;
 
-        let backed_up = lock(&this.backed_up)?;
-        let mut written = lock(&backup_of.tracking.written)?;
-        let Some(written) = written.as_mut() else {
+        let mut recorded = lock(&this.recorded)?;
+        let Some(written) = recorded.written_since(backup_of.id) else {
             return Ok(None);
         };
+        let written: Vec<(Column, Box<[u8]>)> = written
+            .into_iter()
+            .map(|(column, key)| (column, key.into()))
+            .collect();
 
         // The other backups of this layer are owed the keys that the undo writes.
-        for other in backed_up.iter() {
-            if Arc::ptr_eq(other, &backup_of.tracking) {
-                continue;
-            }
-
-            if let Ok(mut other) = other.written.lock()
-                && let Some(other) = other.as_mut()
-            {
-                other.extend(written);
+        if recorded.backups.len() > 1 {
+            for (column, key) in &written {
+                recorded.record(*column, key);
             }
         }
 
         let db = this.db()?;
-        undo_writes(db, &source.snapshot, written, db)?;
+        undo_writes(db, &source.snapshot, &written, db)?;
 
         // The backup stays one of this layer, which now holds what the backup does.
-        written.clear();
+        recorded.restored(backup_of.id);
 
         Ok(Some(prepared))
     }
@@ -1855,6 +1952,114 @@ mod tests {
         PersistenceLayer::try_restore(source, backup, || Ok(()))
             .expect("Restoring should not fail")
             .is_some()
+    }
+
+    #[test]
+    fn test_recorded_keys_are_those_written_since_each_backup() {
+        use Column::*;
+
+        let mut recorded = Recorded::default();
+
+        // Nothing is recorded without a backup.
+        recorded.record(Values, b"early");
+        assert!(recorded.log.bytes.is_empty());
+
+        let first = recorded.add_backup();
+        for key in [b"b".as_slice(), b"", b"a", b"b"] {
+            recorded.record(Values, key);
+        }
+        recorded.record(Blobs, b"a");
+
+        let second = recorded.add_backup();
+        recorded.record(Values, b"c");
+        recorded.record(Values, b"a");
+
+        let written = |recorded: &Recorded, id| {
+            let written = recorded
+                .written_since(id)
+                .expect("The backup is recorded for");
+            let written: Vec<_> = written
+                .into_iter()
+                .map(|(column, key)| (column, key.to_vec()))
+                .collect();
+            written
+        };
+        let keys = |keys: &[(Column, &[u8])]| -> Vec<(Column, Vec<u8>)> {
+            keys.iter()
+                .map(|(column, key)| (*column, key.to_vec()))
+                .collect()
+        };
+
+        assert_eq!(
+            written(&recorded, first),
+            keys(&[
+                (Values, b""),
+                (Values, b"a"),
+                (Values, b"b"),
+                (Values, b"c"),
+                (Blobs, b"a")
+            ])
+        );
+        assert_eq!(
+            written(&recorded, second),
+            keys(&[(Values, b"a"), (Values, b"c")])
+        );
+
+        recorded.restored(first);
+        assert!(written(&recorded, first).is_empty());
+        assert_eq!(
+            written(&recorded, second),
+            keys(&[(Values, b"a"), (Values, b"c")])
+        );
+
+        assert!(recorded.remove_backup(first));
+        assert!(recorded.written_since(first).is_none());
+        assert!(!recorded.remove_backup(second));
+        assert!(recorded.log.bytes.is_empty());
+    }
+
+    #[test]
+    fn test_recorded_keys_grow_with_the_keys_rather_than_with_the_writes() {
+        let key = |key: u8| [key; 32];
+        let distinct = |recorded: &Recorded, id| -> Vec<u8> {
+            let written = recorded
+                .written_since(id)
+                .expect("The backup is recorded for");
+            written.into_iter().map(|(_, key)| key[0]).collect()
+        };
+
+        let mut recorded = Recorded::default();
+
+        let first = recorded.add_backup();
+        for early in 0..100 {
+            recorded.record(Column::Values, &key(early));
+        }
+
+        // The second backup is owed none of the keys written before it, however they are kept.
+        let second = recorded.add_backup();
+        let mut pushed = 0;
+        while pushed <= 4 * Recorded::MIN_COMPACTION_SIZE {
+            for late in 50..150 {
+                recorded.record(Column::Values, &key(late));
+                pushed += 32;
+            }
+        }
+
+        assert!(recorded.log.bytes.len() <= 2 * Recorded::MIN_COMPACTION_SIZE);
+        assert_eq!(distinct(&recorded, first), (0..150).collect::<Vec<_>>());
+        assert_eq!(distinct(&recorded, second), (50..150).collect::<Vec<_>>());
+
+        // Nor is a backup that was restored.
+        recorded.restored(first);
+        while pushed <= 8 * Recorded::MIN_COMPACTION_SIZE {
+            for late in 100..120 {
+                recorded.record(Column::Values, &key(late));
+                pushed += 32;
+            }
+        }
+
+        assert_eq!(distinct(&recorded, first), (100..120).collect::<Vec<_>>());
+        assert_eq!(distinct(&recorded, second), (50..150).collect::<Vec<_>>());
     }
 
     #[test]
