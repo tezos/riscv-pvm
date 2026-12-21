@@ -9,7 +9,6 @@
 //! background thread. It allows non-blocking `set`, `write` and `delete` operations while still
 //! providing synchronous access to `hash` and `commit` operations.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -196,7 +195,7 @@ pub mod stats {
 }
 
 /// Alias for the inner workings of the [`Command`] struct to make Clippy happy
-type DynCommand<KV> = dyn FnOnce(&mut MerkleLayer<KV, Normal>, &mut BTreeSet<Key>) + Send;
+type DynCommand<KV> = dyn FnOnce(&mut MerkleLayer<KV, Normal>) + Send;
 
 /// Commands that will be sent to the background worker thread to manipulate the Merkle layer
 ///
@@ -241,10 +240,6 @@ type DynCommand<KV> = dyn FnOnce(&mut MerkleLayer<KV, Normal>, &mut BTreeSet<Key
 /// _must_ occur before the synchronisation points. If it occurs after, then the race condition
 /// cannot have happened to begin with: as all the prior operations will be fully handled first,
 /// before any problematic operations can occur.
-///
-/// To ensure this condition is upheld, the Merkle worker tracks potentially inconsistent keys,
-/// removing them once operations restoring consistency are handled. We ensure that no inconsistent
-/// keys exist, when at synchronisation points.
 struct Command<KV> {
     apply: Box<DynCommand<KV>>,
 
@@ -258,8 +253,8 @@ impl<KV> Command<KV> {
     }
 
     /// Apply this command to the Merkle layer.
-    fn apply(self, layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>) {
-        (self.apply)(layer, consistency);
+    fn apply(self, layer: &mut MerkleLayer<KV, Normal>) {
+        (self.apply)(layer);
     }
 
     /// Construct a command that performs a [`MerkleLayer::write`].
@@ -269,29 +264,20 @@ impl<KV> Command<KV> {
     {
         Self::with_key(
             Some(key.clone()),
-            Box::new(
-                move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
-                    match layer.write(&key, offset, &value) {
-                        Err(Error::Operational(OperationalError::CommitValueMissing {
-                            key: missing_key,
-                            source: _,
-                        })) if key == missing_key => {
-                            // mark key as inconsistent
-                            consistency.insert(key);
-                        }
-                        Err(Error::InvalidArgument(InvalidArgumentError::OffsetTooLarge)) => {
-                            // mark key as inconsistent
-                            consistency.insert(key);
-                        }
-                        Ok(()) => {
-                            consistency.remove(&key);
-                        }
-                        Err(error) => {
-                            panic!("Writing to the Merkle layer should succeed, got {error}")
-                        }
+            Box::new(move |layer: &mut MerkleLayer<KV, Normal>| {
+                match layer.write(&key, offset, &value) {
+                    Ok(()) => {}
+                    // A later command for the key restores it.
+                    Err(Error::Operational(OperationalError::CommitValueMissing {
+                        key: missing_key,
+                        source: _,
+                    })) if key == missing_key => {}
+                    Err(Error::InvalidArgument(InvalidArgumentError::OffsetTooLarge)) => {}
+                    Err(error) => {
+                        panic!("Writing to the Merkle layer should succeed, got {error}")
                     }
-                },
-            ),
+                }
+            }),
         )
     }
 
@@ -302,25 +288,19 @@ impl<KV> Command<KV> {
     {
         Self::with_key(
             Some(key.clone()),
-            Box::new(
-                move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
-                    match layer.set(&key, &value) {
-                        Err(OperationalError::CommitValueMissing {
-                            key: missing_key,
-                            source: _,
-                        }) if key == missing_key => {
-                            // mark key as inconsistent
-                            consistency.insert(key);
-                        }
-                        Ok(()) => {
-                            consistency.remove(&key);
-                        }
-                        Err(error) => {
-                            panic!("Setting in the Merkle layer should succeed, got {error}")
-                        }
+            Box::new(move |layer: &mut MerkleLayer<KV, Normal>| {
+                match layer.set(&key, &value) {
+                    Ok(()) => {}
+                    // A later command for the key restores it.
+                    Err(OperationalError::CommitValueMissing {
+                        key: missing_key,
+                        source: _,
+                    }) if key == missing_key => {}
+                    Err(error) => {
+                        panic!("Setting in the Merkle layer should succeed, got {error}")
                     }
-                },
-            ),
+                }
+            }),
         )
     }
 
@@ -331,16 +311,11 @@ impl<KV> Command<KV> {
     {
         Self::with_key(
             Some(key.clone()),
-            Box::new(
-                move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
-                    layer
-                        .delete(&key)
-                        .expect("Deleting from the Merkle layer should succeed.");
-
-                    // delete always restores consistency
-                    consistency.remove(&key);
-                },
-            ),
+            Box::new(move |layer: &mut MerkleLayer<KV, Normal>| {
+                layer
+                    .delete(&key)
+                    .expect("Deleting from the Merkle layer should succeed.");
+            }),
         )
     }
 
@@ -358,17 +333,10 @@ impl<KV> Command<KV> {
 
         let this = Self::with_key(
             None,
-            Box::new(
-                move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
-                    assert!(
-                        consistency.is_empty(),
-                        "Inconsistent layer on clone: {consistency:?}"
-                    );
-
-                    let result = layer.clone_with(store);
-                    let _ = sender.send(result);
-                },
-            ),
+            Box::new(move |layer: &mut MerkleLayer<KV, Normal>| {
+                let result = layer.clone_with(store);
+                let _ = sender.send(result);
+            }),
         );
 
         let receive = || {
@@ -390,11 +358,9 @@ impl<KV> Command<KV> {
 
         let this = Self::with_key(
             None,
-            Box::new(
-                move |_layer: &mut MerkleLayer<KV, Normal>, _consistency: &mut BTreeSet<Key>| {
-                    let _ = sender.send(());
-                },
-            ),
+            Box::new(move |_layer: &mut MerkleLayer<KV, Normal>| {
+                let _ = sender.send(());
+            }),
         );
 
         let receive = || {
@@ -415,17 +381,10 @@ impl<KV> Command<KV> {
 
         let this = Self::with_key(
             None,
-            Box::new(
-                move |layer: &mut MerkleLayer<KV, Normal>, consistency: &mut BTreeSet<Key>| {
-                    assert!(
-                        consistency.is_empty(),
-                        "Inconsistent layer on hash: {consistency:?}"
-                    );
-
-                    let result = layer.hash();
-                    let _ = sender.send(result);
-                },
-            ),
+            Box::new(move |layer: &mut MerkleLayer<KV, Normal>| {
+                let result = layer.hash();
+                let _ = sender.send(result);
+            }),
         );
 
         let receive = || {
@@ -559,8 +518,6 @@ impl<KV> MerkleWorker<KV> {
 
         async_handle.spawn(async move {
             let mut layer = layer;
-            let mut consistency = BTreeSet::new();
-
             let mut receiver: mpsc::UnboundedReceiver<Command<KV>> = receiver;
 
             let warming = Warming::configured();
@@ -615,7 +572,7 @@ impl<KV> MerkleWorker<KV> {
                     #[cfg(test_utils)]
                     let before = (stats::thread_loads(), std::time::Instant::now());
 
-                    cmd.apply(&mut layer, &mut consistency);
+                    cmd.apply(&mut layer);
 
                     #[cfg(test_utils)]
                     {
@@ -970,8 +927,6 @@ mod tests {
     // for keys that exist, keys that do not, deletions, writes that are rejected, and keys whose
     // path an earlier command of the batch reshapes.
     kv_test!(warming_changes_no_outcome, KV: super::BackgroundPersistentKeyValueStore, {
-        use std::collections::BTreeSet;
-
         use super::Command;
         use super::Warming;
         use crate::storage::PersistentKeyValueStore;
@@ -1019,16 +974,13 @@ mod tests {
         assert!(warming.warm(&warmed, &batch) > 0);
         assert_eq!(warmed.hash(), *commit.as_hash());
 
-        let mut warmed_consistency = BTreeSet::new();
         for command in batch {
-            command.apply(&mut warmed, &mut warmed_consistency);
+            command.apply(&mut warmed);
         }
-        let mut plain_consistency = BTreeSet::new();
         for command in commands() {
-            command.apply(&mut plain, &mut plain_consistency);
+            command.apply(&mut plain);
         }
 
-        assert_eq!(warmed_consistency, plain_consistency);
         assert_eq!(warmed.hash(), plain.hash());
         assert_eq!(
             warmed.commit(&options).unwrap(),
