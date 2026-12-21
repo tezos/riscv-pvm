@@ -25,6 +25,8 @@ In normal operation you use `Registry<PersistenceLayer, Normal>`, created over a
 | `database(index)`, `database_mut(index)` | Reach a database to operate on it |
 | `copy_database(src, dst)` | Replace database `dst` with a copy of database `src` |
 | `move_database(src, dst)` | Replace database `dst` with database `src`, leaving an empty database at `src` |
+| `backup_database(src, dst)` | As `copy_database`, but cheap when the backup is only kept to restore `src` or to be cleared (see [Backups](/new-durable-storage/persistence-layer#backups)) |
+| `restore_database(src, dst)` | As `move_database`, but cheap when `src` is a backup of `dst` |
 | `clear_database(index)` | Replace a database with an empty one |
 | `try_clone()` | Copy the whole Registry |
 | `clone_read_only()` | Copy a read-only Registry, at no cost |

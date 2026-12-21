@@ -42,6 +42,14 @@ enum Draw {
     Clear {
         index: Index,
     },
+    Backup {
+        src: Index,
+        dst: Index,
+    },
+    Restore {
+        src: Index,
+        dst: Index,
+    },
 }
 
 /// A single skeleton draw. Weights mirror `<RegistryOperationView as OperationView>::strategy`.
@@ -56,20 +64,23 @@ enum Draw {
 /// run, the mean number of databases is `2 * permanent`, while the run will typically spend rather
 /// more than half its time with fewer than that---the distribution is skewed towards lower values.
 fn draw_strategy(permanent: usize, keep_stable_size: bool) -> impl Strategy<Value = Draw> {
-    let (p_database, p_grow, p_shrink, p_copy, p_move, p_clear) = if keep_stable_size {
-        let permanent = permanent as u32;
-        let scale = 2 * permanent + 1;
-        (
-            88 * scale,
-            6 * permanent,
-            6 * (permanent + 1),
-            3 * scale,
-            2 * scale,
-            scale,
-        )
-    } else {
-        (88, 4, 2, 3, 2, 1)
-    };
+    let (p_database, p_grow, p_shrink, p_copy, p_move, p_clear, p_backup, p_restore) =
+        if keep_stable_size {
+            let permanent = permanent as u32;
+            let scale = 2 * permanent + 1;
+            (
+                88 * scale,
+                6 * permanent,
+                6 * (permanent + 1),
+                3 * scale,
+                2 * scale,
+                scale,
+                2 * scale,
+                2 * scale,
+            )
+        } else {
+            (88, 4, 2, 3, 2, 1, 2, 2)
+        };
 
     prop_oneof![
         p_database => (
@@ -89,6 +100,10 @@ fn draw_strategy(permanent: usize, keep_stable_size: bool) -> impl Strategy<Valu
         p_copy => (any::<Index>(), any::<Index>()).prop_map(|(src, dst)| Draw::Copy { src, dst }),
         p_move => (any::<Index>(), any::<Index>()).prop_map(|(src, dst)| Draw::Move { src, dst }),
         p_clear => any::<Index>().prop_map(|index| Draw::Clear { index }),
+        p_backup => (any::<Index>(), any::<Index>())
+            .prop_map(|(src, dst)| Draw::Backup { src, dst }),
+        p_restore => (any::<Index>(), any::<Index>())
+            .prop_map(|(src, dst)| Draw::Restore { src, dst }),
     ]
 }
 
@@ -173,6 +188,26 @@ fn resolve(pools: &[KeyPools], permanent: usize, draws: Vec<Draw>) -> Vec<Regist
                     let i = permanent + index.index(len - permanent);
                     pools_sim[i] = KeyPools::default();
                     out.push(RegistryOperation::ClearDatabase(i));
+                }
+            }
+            Draw::Backup { src, dst } => {
+                // As a copy: only the destination must be non-permanent.
+                if len > permanent {
+                    let s = src.index(len);
+                    let d = permanent + dst.index(len - permanent);
+                    pools_sim[d] = pools_sim[s].clone();
+                    out.push(RegistryOperation::BackupDatabase(s, d));
+                }
+            }
+            Draw::Restore { src, dst } => {
+                // As a move: both endpoints must be non-permanent.
+                if len > permanent {
+                    let s = permanent + src.index(len - permanent);
+                    let d = permanent + dst.index(len - permanent);
+                    if s != d {
+                        pools_sim[d] = std::mem::take(&mut pools_sim[s]);
+                    }
+                    out.push(RegistryOperation::RestoreDatabase(s, d));
                 }
             }
         }

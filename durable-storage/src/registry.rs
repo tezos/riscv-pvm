@@ -722,6 +722,53 @@ impl<KV: ReadableKeyValueStore, M: Mode> Registry<KV, M> {
         Ok(())
     }
 
+    /// Copy the contents of database at `src_index` to database at `dst_index`, as a backup: a
+    /// copy that is meant to be discarded with [`Registry::clear_database`], or restored with
+    /// [`Registry::restore_database`].
+    ///
+    /// The outcome is that of [`Registry::copy_database`]. A backup may be cheaper to take, at the
+    /// cost of a full copy once it is used for anything but reading.
+    pub fn backup_database(&mut self, src_index: usize, dst_index: usize) -> Result<(), Error>
+    where
+        KV: BackgroundWriteableKeyValueStore,
+        M: RegistryMode + VectorMode,
+    {
+        self.validate_index(src_index)?;
+        self.validate_index(dst_index)?;
+
+        if src_index == dst_index {
+            // No-op if backing up to the same index.
+            return Ok(());
+        }
+
+        M::backup_database(&self.inner, &mut self.databases, src_index, dst_index)?;
+
+        Ok(())
+    }
+
+    /// Move the contents of database at `src_index` to database at `dst_index`, where `src_index`
+    /// holds a backup of the latter taken with [`Registry::backup_database`]. The source database
+    /// is replaced with an empty database.
+    ///
+    /// The outcome is that of [`Registry::move_database`], whatever the two databases hold.
+    pub fn restore_database(&mut self, src_index: usize, dst_index: usize) -> Result<(), Error>
+    where
+        KV: BackgroundWriteableKeyValueStore,
+        M: RegistryMode + VectorMode,
+    {
+        self.validate_index(src_index)?;
+        self.validate_index(dst_index)?;
+
+        if src_index == dst_index {
+            // No-op if restoring to the same index.
+            return Ok(());
+        }
+
+        M::restore_database(&self.inner, &mut self.databases, src_index, dst_index)?;
+
+        Ok(())
+    }
+
     /// Move the contents of database at `src_index` to database at `dst_index`. The source
     /// database is replaced with an empty database.
     pub fn move_database(&mut self, src_index: usize, dst_index: usize) -> Result<(), Error>
@@ -834,6 +881,27 @@ pub trait RegistryMode: VectorMode {
         dst_index: usize,
     ) -> Result<(), OperationalError>;
 
+    /// See [`Registry::backup_database`]. To the same outcome as [`RegistryMode::copy_database`].
+    fn backup_database<KV: BackgroundWriteableKeyValueStore>(
+        inner: &Self::Select<RegistryTemplate<KV>>,
+        databases: &mut Vector<Database<KV, Self>, Self>,
+        src_index: usize,
+        dst_index: usize,
+    ) -> Result<(), OperationalError> {
+        Self::copy_database(inner, databases, src_index, dst_index)
+    }
+
+    /// See [`Registry::restore_database`]. To the same outcome as
+    /// [`RegistryMode::move_database`].
+    fn restore_database<KV: BackgroundWriteableKeyValueStore>(
+        inner: &Self::Select<RegistryTemplate<KV>>,
+        databases: &mut Vector<Database<KV, Self>, Self>,
+        src_index: usize,
+        dst_index: usize,
+    ) -> Result<(), OperationalError> {
+        Self::move_database(inner, databases, src_index, dst_index)
+    }
+
     /// Clear the database at `index`.
     fn clear_database<KV: BackgroundWriteableKeyValueStore>(
         inner: &Self::Select<RegistryTemplate<KV>>,
@@ -874,6 +942,42 @@ impl RegistryMode for Normal {
         let db_to_move = std::mem::replace(&mut databases[src_index], empty);
         databases[dst_index] = db_to_move;
         Ok(())
+    }
+
+    fn backup_database<KV: BackgroundWriteableKeyValueStore>(
+        inner: &Self::Select<RegistryTemplate<KV>>,
+        databases: &mut Vector<Database<KV, Self>, Self>,
+        src_index: usize,
+        dst_index: usize,
+    ) -> Result<(), OperationalError> {
+        let backup = databases[src_index].try_backup_with(inner.runtime.handle()?, &inner.repo)?;
+        databases[dst_index] = backup;
+        Ok(())
+    }
+
+    fn restore_database<KV: BackgroundWriteableKeyValueStore>(
+        inner: &Self::Select<RegistryTemplate<KV>>,
+        databases: &mut Vector<Database<KV, Self>, Self>,
+        src_index: usize,
+        dst_index: usize,
+    ) -> Result<(), OperationalError> {
+        let handle = inner.runtime.handle()?;
+        let empty = Self::try_new_database(inner)?;
+        let backup = std::mem::replace(&mut databases[src_index], empty);
+
+        match databases[dst_index].try_restore_from(handle, &backup) {
+            Ok(true) => Ok(()),
+
+            Ok(false) => {
+                databases[dst_index] = backup;
+                Ok(())
+            }
+
+            Err(error) => {
+                databases[src_index] = backup;
+                Err(error)
+            }
+        }
     }
 
     fn clear_database<KV: BackgroundWriteableKeyValueStore>(
@@ -1442,6 +1546,15 @@ pub(super) mod tests {
 
         assert_invalid_index_error!(registry.move_database(2, 0), "move", "from");
 
+        // Test backup and restore operations with invalid indices
+        assert_invalid_index_error!(registry.backup_database(0, 2), "backup", "to");
+
+        assert_invalid_index_error!(registry.backup_database(2, 0), "backup", "from");
+
+        assert_invalid_index_error!(registry.restore_database(0, 2), "restore", "to");
+
+        assert_invalid_index_error!(registry.restore_database(2, 0), "restore", "from");
+
         // Test clear operation with invalid index
         assert_invalid_index_error!(registry.clear_database(2), "clear", "");
     });
@@ -1553,6 +1666,471 @@ pub(super) mod tests {
         assert_chunked_value::<KV>(&registry, 1, &key, &value);
     });
 
+    /// The keys [`seed_backup`] and [`modify_backed_up`] write.
+    fn backup_keys() -> [Key; 4] {
+        [b"set".as_slice(), b"written", b"deleted", b"added"]
+            .map(|key| Key::new(key).expect("Size less than KEY_MAX_SIZE"))
+    }
+
+    /// Populate a database to take a backup of.
+    fn seed_backup<KV: BackgroundWriteableKeyValueStore>(
+        registry: &mut Registry<KV, Normal>,
+        db_index: usize,
+    ) {
+        let [set, written, deleted, _added] = backup_keys();
+        let database = &mut registry.databases[db_index];
+
+        for (key, value) in [
+            (set, b"before".as_slice()),
+            (written, b"be"),
+            (deleted, b"before"),
+        ] {
+            database
+                .set(key, Bytes::from_static(value))
+                .expect("Setting should succeed");
+        }
+    }
+
+    /// Change every key [`seed_backup`] wrote, and add one.
+    fn modify_backed_up<KV: BackgroundWriteableKeyValueStore>(
+        registry: &mut Registry<KV, Normal>,
+        db_index: usize,
+    ) {
+        let [set, written, deleted, added] = backup_keys();
+        let database = &mut registry.databases[db_index];
+
+        database
+            .set(set, Bytes::from_static(b"after"))
+            .expect("Setting should succeed");
+        database
+            .write(written, 2, Bytes::from_static(b"fore"))
+            .expect("Writing should succeed");
+        database.delete(deleted).expect("Deleting should succeed");
+        database
+            .set(added, Bytes::from_static(b"after"))
+            .expect("Setting should succeed");
+    }
+
+    /// Assert that a database holds exactly `value` under `key`, or nothing if `None`.
+    fn assert_holds<KV: BackgroundWriteableKeyValueStore>(
+        registry: &Registry<KV, Normal>,
+        db_index: usize,
+        key: &Key,
+        value: Option<&[u8]>,
+    ) {
+        let database = &registry.databases[db_index];
+
+        match value {
+            Some(value) => {
+                let read = database
+                    .read_bytes(key, 0, value.len() + 1)
+                    .expect("Reading should succeed");
+                assert_eq!(read.as_ref(), value);
+            }
+            None => assert!(!database.exists(key).expect("Checking should succeed")),
+        }
+    }
+
+    /// Assert that a database holds what [`seed_backup`] wrote and nothing of
+    /// [`modify_backed_up`].
+    fn assert_seeded<KV: BackgroundWriteableKeyValueStore>(
+        registry: &Registry<KV, Normal>,
+        db_index: usize,
+    ) {
+        let [set, written, deleted, added] = backup_keys();
+
+        assert_holds::<KV>(registry, db_index, &set, Some(b"before"));
+        assert_holds::<KV>(registry, db_index, &written, Some(b"be"));
+        assert_holds::<KV>(registry, db_index, &deleted, Some(b"before"));
+        assert_holds::<KV>(registry, db_index, &added, None);
+    }
+
+    /// Assert that a database holds what [`seed_backup`] wrote as changed by
+    /// [`modify_backed_up`].
+    fn assert_modified<KV: BackgroundWriteableKeyValueStore>(
+        registry: &Registry<KV, Normal>,
+        db_index: usize,
+    ) {
+        let [set, written, deleted, added] = backup_keys();
+
+        assert_holds::<KV>(registry, db_index, &set, Some(b"after"));
+        assert_holds::<KV>(registry, db_index, &written, Some(b"before"));
+        assert_holds::<KV>(registry, db_index, &deleted, None);
+        assert_holds::<KV>(registry, db_index, &added, Some(b"after"));
+    }
+
+    fn database_hash<KV: BackgroundWriteableKeyValueStore>(
+        registry: &Registry<KV, Normal>,
+        db_index: usize,
+    ) -> Hash {
+        registry.databases[db_index]
+            .hash()
+            .expect("Hashing should succeed")
+    }
+
+    kv_test!(test_backup_database, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo);
+        let stale = Key::new(b"stale").expect("Size less than KEY_MAX_SIZE");
+
+        seed_backup::<KV>(&mut registry, 0);
+        populate_database_with_key_value::<KV>(&mut registry, 1, stale.as_ref(), b"value");
+        let seeded = database_hash::<KV>(&registry, 0);
+
+        registry.backup_database(0, 1).expect("Backup should succeed");
+
+        assert_seeded::<KV>(&registry, 1);
+        assert_holds::<KV>(&registry, 1, &stale, None);
+
+        // The backup holds what the source did, whatever the source does next.
+        modify_backed_up::<KV>(&mut registry, 0);
+        let modified = database_hash::<KV>(&registry, 0);
+
+        assert_modified::<KV>(&registry, 0);
+        assert_seeded::<KV>(&registry, 1);
+        assert_eq!(database_hash::<KV>(&registry, 1), seeded);
+        assert_ne!(modified, seeded);
+
+        // Discarding it leaves the source as it is.
+        registry.clear_database(1).expect("Clearing should succeed");
+
+        assert_modified::<KV>(&registry, 0);
+        assert_eq!(database_hash::<KV>(&registry, 0), modified);
+
+        (seeded, modified)
+    });
+
+    kv_test!(test_restore_database, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo);
+
+        seed_backup::<KV>(&mut registry, 0);
+        let seeded = database_hash::<KV>(&registry, 0);
+        let empty = database_hash::<KV>(&registry, 1);
+
+        registry.backup_database(0, 1).expect("Backup should succeed");
+        modify_backed_up::<KV>(&mut registry, 0);
+        let (large, _value) = write_pending_value::<KV>(&mut registry, 0);
+
+        registry.restore_database(1, 0).expect("Restoring should succeed");
+
+        assert_seeded::<KV>(&registry, 0);
+        assert_holds::<KV>(&registry, 0, &large, None);
+        assert_eq!(database_hash::<KV>(&registry, 0), seeded);
+        assert_eq!(database_hash::<KV>(&registry, 1), empty);
+
+        // The restored database is one like any other: it ends where a database that was never
+        // backed up does.
+        modify_backed_up::<KV>(&mut registry, 0);
+        seed_backup::<KV>(&mut registry, 1);
+        modify_backed_up::<KV>(&mut registry, 1);
+
+        assert_modified::<KV>(&registry, 0);
+        let modified = database_hash::<KV>(&registry, 0);
+        assert_eq!(modified, database_hash::<KV>(&registry, 1));
+
+        (seeded, modified)
+    });
+
+    kv_test!(test_restore_database_repeatedly, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo);
+
+        seed_backup::<KV>(&mut registry, 0);
+        let seeded = database_hash::<KV>(&registry, 0);
+
+        for _ in 0..3 {
+            registry.backup_database(0, 1).expect("Backup should succeed");
+            modify_backed_up::<KV>(&mut registry, 0);
+            registry.restore_database(1, 0).expect("Restoring should succeed");
+
+            assert_seeded::<KV>(&registry, 0);
+            assert_eq!(database_hash::<KV>(&registry, 0), seeded);
+        }
+
+        seeded
+    });
+
+    kv_test!(test_restore_database_onto_another, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo);
+        registry.resize_tick(3).expect("Growing the registry should succeed.");
+
+        seed_backup::<KV>(&mut registry, 0);
+        let seeded = database_hash::<KV>(&registry, 0);
+        let empty = database_hash::<KV>(&registry, 1);
+
+        registry.backup_database(0, 1).expect("Backup should succeed");
+        modify_backed_up::<KV>(&mut registry, 0);
+        let modified = database_hash::<KV>(&registry, 0);
+
+        registry.restore_database(1, 2).expect("Restoring should succeed");
+
+        assert_modified::<KV>(&registry, 0);
+        assert_seeded::<KV>(&registry, 2);
+        assert_eq!(database_hash::<KV>(&registry, 0), modified);
+        assert_eq!(database_hash::<KV>(&registry, 1), empty);
+        assert_eq!(database_hash::<KV>(&registry, 2), seeded);
+
+        // What was a backup of the first database still restores it.
+        registry.restore_database(2, 0).expect("Restoring should succeed");
+
+        assert_seeded::<KV>(&registry, 0);
+        assert_eq!(database_hash::<KV>(&registry, 0), seeded);
+
+        (seeded, modified)
+    });
+
+    kv_test!(test_restore_database_keeps_the_pending_chunked_write_of_the_backup, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo);
+        registry.resize_tick(3).expect("Growing the registry should succeed.");
+
+        seed_backup::<KV>(&mut registry, 0);
+        seed_backup::<KV>(&mut registry, 2);
+
+        registry.backup_database(0, 1).expect("Backup should succeed");
+        modify_backed_up::<KV>(&mut registry, 0);
+        write_pending_value::<KV>(&mut registry, 0);
+
+        let (key, value) = write_pending_value::<KV>(&mut registry, 1);
+        write_pending_value::<KV>(&mut registry, 2);
+
+        registry.restore_database(1, 0).expect("Restoring should succeed");
+
+        assert_seeded::<KV>(&registry, 0);
+        assert_chunked_value::<KV>(&registry, 0, &key, &value);
+        let restored = database_hash::<KV>(&registry, 0);
+        assert_eq!(restored, database_hash::<KV>(&registry, 2));
+
+        restored
+    });
+
+    kv_test!(test_restore_database_after_checkout, KV: BackgroundPersistentKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo.clone());
+
+        seed_backup::<KV>(&mut registry, 0);
+        let seeded = database_hash::<KV>(&registry, 0);
+        let commit = registry.commit().expect("Commit should succeed");
+
+        modify_backed_up::<KV>(&mut registry, 0);
+        let modified = database_hash::<KV>(&registry, 0);
+
+        // Nothing of a registry just checked out is loaded: values are read through the backup
+        // in one, and only through its source in the other.
+        for read_backup in [true, false] {
+            let mut registry = Registry::<KV, Normal>::checkout(repo.clone(), commit)
+                .expect("Checkout should succeed");
+
+            registry.backup_database(0, 1).expect("Backup should succeed");
+            modify_backed_up::<KV>(&mut registry, 0);
+            if read_backup {
+                assert_seeded::<KV>(&registry, 1);
+            }
+
+            registry.restore_database(1, 0).expect("Restoring should succeed");
+
+            assert_seeded::<KV>(&registry, 0);
+            assert_eq!(database_hash::<KV>(&registry, 0), seeded);
+
+            modify_backed_up::<KV>(&mut registry, 0);
+            assert_modified::<KV>(&registry, 0);
+            assert_eq!(database_hash::<KV>(&registry, 0), modified);
+        }
+
+        (seeded, modified)
+    });
+
+    kv_test!(test_writing_to_a_backup, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo);
+        let own = Key::new(b"own").expect("Size less than KEY_MAX_SIZE");
+
+        seed_backup::<KV>(&mut registry, 0);
+        registry.backup_database(0, 1).expect("Backup should succeed");
+        modify_backed_up::<KV>(&mut registry, 0);
+
+        populate_database_with_key_value::<KV>(&mut registry, 1, own.as_ref(), b"value");
+
+        assert_seeded::<KV>(&registry, 1);
+        assert_holds::<KV>(&registry, 1, &own, Some(b"value"));
+        assert_modified::<KV>(&registry, 0);
+        assert_holds::<KV>(&registry, 0, &own, None);
+        let written = database_hash::<KV>(&registry, 1);
+
+        registry.restore_database(1, 0).expect("Restoring should succeed");
+
+        assert_seeded::<KV>(&registry, 0);
+        assert_holds::<KV>(&registry, 0, &own, Some(b"value"));
+        assert_eq!(database_hash::<KV>(&registry, 0), written);
+
+        written
+    });
+
+    kv_test!(test_backup_database_twice, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo);
+        registry.resize_tick(3).expect("Growing the registry should succeed.");
+        let [set, ..] = backup_keys();
+
+        seed_backup::<KV>(&mut registry, 0);
+        let seeded = database_hash::<KV>(&registry, 0);
+        registry.backup_database(0, 1).expect("Backup should succeed");
+
+        registry.databases[0]
+            .set(set.clone(), Bytes::from_static(b"between"))
+            .expect("Setting should succeed");
+        let between = database_hash::<KV>(&registry, 0);
+        registry.backup_database(0, 2).expect("Backup should succeed");
+
+        modify_backed_up::<KV>(&mut registry, 0);
+
+        registry.restore_database(2, 0).expect("Restoring should succeed");
+        assert_holds::<KV>(&registry, 0, &set, Some(b"between"));
+        assert_eq!(database_hash::<KV>(&registry, 0), between);
+
+        modify_backed_up::<KV>(&mut registry, 0);
+
+        registry.restore_database(1, 0).expect("Restoring should succeed");
+        assert_seeded::<KV>(&registry, 0);
+        assert_eq!(database_hash::<KV>(&registry, 0), seeded);
+
+        (seeded, between)
+    });
+
+    kv_test!(test_backup_of_a_backup, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo);
+        registry.resize_tick(3).expect("Growing the registry should succeed.");
+
+        seed_backup::<KV>(&mut registry, 0);
+        let seeded = database_hash::<KV>(&registry, 0);
+
+        registry.backup_database(0, 1).expect("Backup should succeed");
+        modify_backed_up::<KV>(&mut registry, 0);
+        registry.backup_database(1, 2).expect("Backup should succeed");
+        modify_backed_up::<KV>(&mut registry, 1);
+
+        assert_seeded::<KV>(&registry, 2);
+        assert_eq!(database_hash::<KV>(&registry, 0), database_hash::<KV>(&registry, 1));
+
+        registry.restore_database(2, 1).expect("Restoring should succeed");
+        registry.restore_database(1, 0).expect("Restoring should succeed");
+
+        assert_seeded::<KV>(&registry, 0);
+        assert_eq!(database_hash::<KV>(&registry, 0), seeded);
+
+        seeded
+    });
+
+    kv_test!(test_backup_database_with_pending_chunked_write, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo);
+
+        let (key, value) = write_pending_value::<KV>(&mut registry, 0);
+
+        registry.backup_database(0, 1).expect("Backup should succeed");
+
+        assert_chunked_value::<KV>(&registry, 1, &key, &value);
+        assert_chunked_value::<KV>(&registry, 0, &key, &value);
+        let backed_up = database_hash::<KV>(&registry, 1);
+        assert_eq!(database_hash::<KV>(&registry, 0), backed_up);
+
+        registry.databases[0]
+            .delete(key.clone())
+            .expect("Deleting should succeed");
+        registry.restore_database(1, 0).expect("Restoring should succeed");
+
+        assert_chunked_value::<KV>(&registry, 0, &key, &value);
+        assert_eq!(database_hash::<KV>(&registry, 0), backed_up);
+
+        backed_up
+    });
+
+    kv_test!(test_backup_and_try_clone, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo);
+
+        seed_backup::<KV>(&mut registry, 0);
+        let seeded = database_hash::<KV>(&registry, 0);
+
+        registry.backup_database(0, 1).expect("Backup should succeed");
+        modify_backed_up::<KV>(&mut registry, 0);
+
+        let mut clone = registry.try_clone().expect("Cloning should succeed");
+
+        for registry in [&mut clone, &mut registry] {
+            assert_modified::<KV>(registry, 0);
+            assert_seeded::<KV>(registry, 1);
+
+            registry.restore_database(1, 0).expect("Restoring should succeed");
+
+            assert_seeded::<KV>(registry, 0);
+            assert_eq!(database_hash::<KV>(registry, 0), seeded);
+        }
+
+        seeded
+    });
+
+    kv_test!(test_backup_survives_commit_and_checkout, KV: BackgroundPersistentKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo.clone());
+
+        seed_backup::<KV>(&mut registry, 0);
+        let seeded = database_hash::<KV>(&registry, 0);
+
+        registry.backup_database(0, 1).expect("Backup should succeed");
+        modify_backed_up::<KV>(&mut registry, 0);
+
+        let commit = registry.commit().expect("Commit should succeed");
+        let mut checked_out =
+            Registry::<KV, Normal>::checkout(repo, commit).expect("Checkout should succeed");
+
+        for registry in [&mut checked_out, &mut registry] {
+            assert_modified::<KV>(registry, 0);
+            assert_seeded::<KV>(registry, 1);
+
+            registry.restore_database(1, 0).expect("Restoring should succeed");
+
+            assert_seeded::<KV>(registry, 0);
+            assert_eq!(database_hash::<KV>(registry, 0), seeded);
+        }
+
+        seeded
+    });
+
+    kv_test!(test_restore_database_with_a_commit_in_flight, KV: BackgroundPersistentKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_size_2_registry::<KV>(repo.clone());
+        let [set, ..] = backup_keys();
+
+        seed_backup::<KV>(&mut registry, 0);
+        let seeded = database_hash::<KV>(&registry, 0);
+
+        registry.backup_database(0, 1).expect("Backup should succeed");
+        modify_backed_up::<KV>(&mut registry, 0);
+        let pending = registry.commit_async().expect("Starting a commit should succeed");
+        registry.databases[0]
+            .set(set.clone(), Bytes::from_static(b"uncommitted"))
+            .expect("Setting should succeed");
+
+        registry.restore_database(1, 0).expect("Restoring should succeed");
+
+        assert_seeded::<KV>(&registry, 0);
+        assert_eq!(database_hash::<KV>(&registry, 0), seeded);
+
+        // The commit holds what the registry did when it was started.
+        let commit = pending.wait().expect("Commit should succeed");
+        let checked_out =
+            Registry::<KV, Normal>::checkout(repo, commit).expect("Checkout should succeed");
+
+        assert_modified::<KV>(&checked_out, 0);
+        assert_seeded::<KV>(&checked_out, 1);
+
+        seeded
+    });
+
     kv_test!(test_database_operations_same_index, KV: BackgroundWriteableKeyValueStore, {
         let (_keepalive, repo) = KV::setup_repo();
         let mut registry = setup_size_2_registry::<KV>(repo);
@@ -1569,6 +2147,17 @@ pub(super) mod tests {
         registry
             .move_database(0, 0)
             .expect("Moving to same index should succeed");
+        assert_pairs_present::<KV>(&registry, 0, &src_pairs);
+
+        // Test backup and restore with same index
+        registry
+            .backup_database(0, 0)
+            .expect("Backing up to same index should succeed");
+        assert_pairs_present::<KV>(&registry, 0, &src_pairs);
+
+        registry
+            .restore_database(0, 0)
+            .expect("Restoring to same index should succeed");
         assert_pairs_present::<KV>(&registry, 0, &src_pairs);
     });
 
@@ -2033,6 +2622,162 @@ pub(super) mod tests {
         nodes
     }
 
+    /// Whether a database is a backup that reads its source, having no database of its own.
+    #[cfg(rocksdb)]
+    fn reads_its_source(
+        registry: &Registry<crate::persistence_layer::PersistenceLayer, Normal>,
+        db_index: usize,
+    ) -> bool {
+        registry.databases[db_index].store().reads_its_source()
+    }
+
+    #[cfg(rocksdb)]
+    #[test]
+    fn test_restore_database_rolls_its_source_back_in_place() {
+        use crate::persistence_layer::PersistenceLayer;
+        use crate::storage::TestKeyValueStoreSetup;
+
+        let (_keepalive, repo) = PersistenceLayer::setup_repo();
+        let mut registry = setup_size_2_registry::<PersistenceLayer>(repo);
+
+        seed_backup::<PersistenceLayer>(&mut registry, 0);
+        let seeded = database_hash::<PersistenceLayer>(&registry, 0);
+        let store = registry.databases[0].store().clone();
+
+        registry
+            .backup_database(0, 1)
+            .expect("Backup should succeed");
+        modify_backed_up::<PersistenceLayer>(&mut registry, 0);
+        assert_seeded::<PersistenceLayer>(&registry, 1);
+        assert_eq!(database_hash::<PersistenceLayer>(&registry, 1), seeded);
+
+        // A chunked write pending in the backup leaves it reading its source.
+        let (key, value) = write_pending_value::<PersistenceLayer>(&mut registry, 1);
+        assert!(reads_its_source(&registry, 1));
+
+        registry
+            .restore_database(1, 0)
+            .expect("Restoring should succeed");
+
+        assert!(std::sync::Arc::ptr_eq(
+            registry.databases[0].store(),
+            &store
+        ));
+        assert_seeded::<PersistenceLayer>(&registry, 0);
+        assert_chunked_value::<PersistenceLayer>(&registry, 0, &key, &value);
+    }
+
+    // Neither the backup a source had before nor the one it still has makes the next one a copy.
+    #[cfg(rocksdb)]
+    #[test]
+    fn test_backup_database_copies_no_database() {
+        use crate::persistence_layer::PersistenceLayer;
+        use crate::storage::TestKeyValueStoreSetup;
+
+        let (_keepalive, repo) = PersistenceLayer::setup_repo();
+        let mut registry = setup_size_2_registry::<PersistenceLayer>(repo);
+        registry
+            .resize_tick(3)
+            .expect("Growing the registry should succeed.");
+
+        seed_backup::<PersistenceLayer>(&mut registry, 0);
+        let store = registry.databases[0].store().clone();
+        let [.., added] = backup_keys();
+
+        for _ in 0..3 {
+            registry
+                .backup_database(0, 1)
+                .expect("Backup should succeed");
+            assert!(reads_its_source(&registry, 1));
+            modify_backed_up::<PersistenceLayer>(&mut registry, 0);
+            registry.clear_database(1).expect("Clearing should succeed");
+
+            // Straight after one was cleared.
+            registry
+                .backup_database(0, 1)
+                .expect("Backup should succeed");
+            assert!(reads_its_source(&registry, 1));
+
+            // Over the one before.
+            registry
+                .backup_database(0, 1)
+                .expect("Backup should succeed");
+            assert!(reads_its_source(&registry, 1));
+            assert_modified::<PersistenceLayer>(&registry, 1);
+
+            registry
+                .restore_database(1, 0)
+                .expect("Restoring should succeed");
+            assert!(std::sync::Arc::ptr_eq(
+                registry.databases[0].store(),
+                &store
+            ));
+            assert_modified::<PersistenceLayer>(&registry, 0);
+
+            // Straight after one was restored, and beside another.
+            seed_backup::<PersistenceLayer>(&mut registry, 0);
+            registry.databases[0]
+                .delete(added.clone())
+                .expect("Deleting should succeed");
+            let seeded = database_hash::<PersistenceLayer>(&registry, 0);
+            registry
+                .backup_database(0, 1)
+                .expect("Backup should succeed");
+            registry
+                .backup_database(0, 2)
+                .expect("Backup should succeed");
+            assert!(reads_its_source(&registry, 1));
+            assert!(reads_its_source(&registry, 2));
+
+            modify_backed_up::<PersistenceLayer>(&mut registry, 0);
+            registry
+                .restore_database(2, 0)
+                .expect("Restoring should succeed");
+            assert!(std::sync::Arc::ptr_eq(
+                registry.databases[0].store(),
+                &store
+            ));
+            assert_seeded::<PersistenceLayer>(&registry, 0);
+            assert_seeded::<PersistenceLayer>(&registry, 1);
+            assert_eq!(database_hash::<PersistenceLayer>(&registry, 0), seeded);
+            assert_eq!(database_hash::<PersistenceLayer>(&registry, 1), seeded);
+
+            registry.clear_database(1).expect("Clearing should succeed");
+        }
+    }
+
+    // A backup that was given a database of its own does not keep that of its source open.
+    #[cfg(rocksdb)]
+    #[test]
+    fn test_backup_with_a_database_of_its_own_lets_go_of_its_source() {
+        use crate::persistence_layer::PersistenceLayer;
+        use crate::storage::TestKeyValueStoreSetup;
+
+        let (_keepalive, repo) = PersistenceLayer::setup_repo();
+        let mut registry = setup_size_2_registry::<PersistenceLayer>(repo);
+
+        seed_backup::<PersistenceLayer>(&mut registry, 0);
+        let source = std::sync::Arc::downgrade(registry.databases[0].store());
+
+        registry
+            .backup_database(0, 1)
+            .expect("Backup should succeed");
+        populate_database_with_key_value::<PersistenceLayer>(&mut registry, 1, b"own", b"value");
+        assert!(!reads_its_source(&registry, 1));
+
+        registry
+            .restore_database(1, 0)
+            .expect("Restoring should succeed");
+        assert_seeded::<PersistenceLayer>(&registry, 0);
+
+        // The Merkle worker of the source lets go of it once it has stopped.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while source.strong_count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(source.strong_count(), 0);
+    }
+
     // A commit whose nodes fail to be written is followed by one that writes every node again,
     // rather than skipping those the failed commit recorded as stored.
     #[cfg(rocksdb)]
@@ -2442,6 +3187,49 @@ pub(super) mod tests {
             .assert_database_value(&key, b"value");
     });
 
+    kv_test!(test_prove_backup_and_restore_database, KV: BackgroundWriteableKeyValueStore, {
+        let (_keepalive, repo) = KV::setup_repo();
+        let mut registry = setup_prove_size_2_registry::<KV>(repo);
+
+        let key = Key::new(&[1]).expect("Size less than KEY_MAX_SIZE");
+        registry
+            .database_mut(0)
+            .expect("Database should exist.")
+            .set(key.clone(), Bytes::from_static(b"before"))
+            .expect("Setting a value should succeed");
+
+        registry
+            .backup_database(0, 1)
+            .expect("Backup should succeed");
+
+        registry
+            .database_mut(0)
+            .expect("Database should exist.")
+            .set(key.clone(), Bytes::from_static(b"after!"))
+            .expect("Setting a value should succeed");
+        registry
+            .database(1)
+            .expect("Database should exist.")
+            .assert_database_value(&key, b"before");
+
+        registry
+            .restore_database(1, 0)
+            .expect("Restoring should succeed");
+
+        registry
+            .database(0)
+            .expect("Database should exist.")
+            .assert_database_value(&key, b"before");
+        assert!(
+            !registry
+                .database(1)
+                .expect("Database should exist.")
+                .exists(&key)
+                .expect("Existence check should succeed"),
+            "The backup should be empty after the restore."
+        );
+    });
+
     kv_test!(test_prove_new, KV: BackgroundWriteableKeyValueStore, {
         let (_keepalive, repo) = KV::setup_repo();
         let registry = setup_prove_registry::<KV>(repo);
@@ -2735,6 +3523,48 @@ pub(super) mod tests {
             .database(1)
             .expect("Database should exist.")
             .assert_database_value(&key, b"value");
+    });
+
+    kv_test!(test_verify_backup_and_restore_database, KV: BackgroundWriteableKeyValueStore, {
+        let mut registry = setup_verify_size_2_registry::<KV>();
+
+        let key = Key::new(&[1]).expect("Size less than KEY_MAX_SIZE");
+        registry
+            .database_mut(0)
+            .expect("Database should exist.")
+            .set(key.clone(), Bytes::from_static(b"before"))
+            .expect("Setting a value should succeed");
+
+        registry
+            .backup_database(0, 1)
+            .expect("Backup should succeed");
+
+        registry
+            .database_mut(0)
+            .expect("Database should exist.")
+            .set(key.clone(), Bytes::from_static(b"after!"))
+            .expect("Setting a value should succeed");
+        registry
+            .database(1)
+            .expect("Database should exist.")
+            .assert_database_value(&key, b"before");
+
+        registry
+            .restore_database(1, 0)
+            .expect("Restoring should succeed");
+
+        registry
+            .database(0)
+            .expect("Database should exist.")
+            .assert_database_value(&key, b"before");
+        assert!(
+            !registry
+                .database(1)
+                .expect("Database should exist.")
+                .exists(&key)
+                .expect("Existence check should succeed"),
+            "The backup should be empty after the restore."
+        );
     });
 
     kv_test!(test_verify_new, KV: BackgroundWriteableKeyValueStore, {

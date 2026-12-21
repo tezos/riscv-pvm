@@ -91,6 +91,18 @@ where
                 .expect("moving the database should succeed");
             StepOutcome::Unit(Ok(()))
         }
+        RegistryOperation::BackupDatabase(src, dst) => {
+            registry
+                .backup_database(*src, *dst)
+                .expect("backing the database up should succeed");
+            StepOutcome::Unit(Ok(()))
+        }
+        RegistryOperation::RestoreDatabase(src, dst) => {
+            registry
+                .restore_database(*src, *dst)
+                .expect("restoring the database should succeed");
+            StepOutcome::Unit(Ok(()))
+        }
         RegistryOperation::ClearDatabase(index) => {
             registry
                 .clear_database(*index)

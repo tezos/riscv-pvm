@@ -70,12 +70,14 @@ impl RegistryLongTestModel {
                     self.databases.pop();
                 }
             }
-            RegistryOperation::CopyDatabase(src, dst) => {
+            RegistryOperation::CopyDatabase(src, dst)
+            | RegistryOperation::BackupDatabase(src, dst) => {
                 if src != dst {
                     self.databases[*dst] = self.databases[*src].clone();
                 }
             }
-            RegistryOperation::MoveDatabase(src, dst) => {
+            RegistryOperation::MoveDatabase(src, dst)
+            | RegistryOperation::RestoreDatabase(src, dst) => {
                 if src != dst {
                     self.databases[*dst] = std::mem::take(&mut self.databases[*src]);
                 }

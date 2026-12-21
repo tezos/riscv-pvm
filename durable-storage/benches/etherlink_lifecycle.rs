@@ -68,6 +68,9 @@
 //!   - `async_then_full`, `partial_then_full`: as `async` and `partial`, except that the run's last
 //!     commit is a Merkle commit with [`Registry::commit`]. Under `async_then_full`, its timed
 //!     commit also waits for the commits still in flight.
+//! - `BACKUP_MODE`: how the safe roots are backed up at the start of a block, one of:
+//!   - `copy` (the default): [`Registry::copy_database`].
+//!   - `snapshot`: [`Registry::backup_database`].
 //! - `GC_INTERVAL_BLOCKS`: collect garbage every this many blocks. `0` never collects. Must be a
 //!   multiple of `COMMIT_INTERVAL_BLOCKS`.
 //! - `GC_KEEP_COMMITS`: how many of the most recent commits a collection retains.
@@ -199,6 +202,7 @@ const COMMIT_INTERVAL_BLOCKS: usize = 1;
 const CHECKOUT_INTERVAL_BLOCKS: usize = 0;
 const HASH_STATE_ROOTS: bool = true;
 const COMMIT_TYPE: CommitType = CommitType::Full;
+const BACKUP_MODE: BackupMode = BackupMode::Copy;
 const GC_INTERVAL_BLOCKS: usize = 0;
 const GC_KEEP_COMMITS: usize = 1;
 const ETH_ACCOUNT_COUNT: usize = 5_000_000;
@@ -233,6 +237,34 @@ const MIB: usize = 1 << 20;
 
 const ACCOUNT_INFO_SIZE: usize = 77;
 const BALANCE_SIZE: usize = 32;
+
+/// How a block backs its safe roots up.
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BackupMode {
+    Copy,
+    Snapshot,
+}
+
+impl BackupMode {
+    fn from_env(name: &str, default: Self) -> Self {
+        match std::env::var(name).as_deref() {
+            Ok("copy") => BackupMode::Copy,
+            Ok("snapshot") => BackupMode::Snapshot,
+            Ok(_) => panic!("{name} must be copy or snapshot"),
+            Err(_) => default,
+        }
+    }
+}
+
+impl std::fmt::Display for BackupMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            BackupMode::Copy => "copy",
+            BackupMode::Snapshot => "snapshot",
+        })
+    }
+}
 
 /// How a block commits.
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -327,6 +359,7 @@ struct Config {
     checkout_interval_blocks: usize,
     hash_state_roots: bool,
     commit_type: CommitType,
+    backup_mode: BackupMode,
     gc_interval_blocks: usize,
     gc_keep_commits: usize,
     /// `None` to draw accounts uniformly.
@@ -395,6 +428,7 @@ impl Config {
         );
         eprintln!("  hash state roots         {}", self.hash_state_roots);
         eprintln!("  commit type              {}", self.commit_type);
+        eprintln!("  backup mode              {}", self.backup_mode);
         eprintln!("  GC                       {gc}");
         eprintln!(
             "  node cache               {} MiB",
@@ -438,6 +472,7 @@ impl Config {
             ),
             hash_state_roots: env_bool("HASH_STATE_ROOTS", HASH_STATE_ROOTS),
             commit_type: CommitType::from_env("COMMIT_TYPE", COMMIT_TYPE),
+            backup_mode: BackupMode::from_env("BACKUP_MODE", BACKUP_MODE),
             gc_interval_blocks: env_usize("GC_INTERVAL_BLOCKS", GC_INTERVAL_BLOCKS),
             gc_keep_commits: env_usize("GC_KEEP_COMMITS", GC_KEEP_COMMITS),
             zipf_exponent: env_f64("ZIPF_EXPONENT"),
@@ -518,6 +553,7 @@ struct Summary {
     transactions_per_block: usize,
     zipf_exponent: Option<f64>,
     commit_type: CommitType,
+    backup_mode: BackupMode,
     blocks: usize,
     storage_access_critical_ms: f64,
     storage_access_catch_up_ms: f64,
@@ -1174,9 +1210,11 @@ impl Chain<'_> {
         self.replay(&workload.setup, None);
         // The kernel copies the safe roots at the end of the setup, where the trace has its copy.
         for root in SAFE_ROOTS {
-            self.registry
-                .copy_database(root, backup(root))
-                .expect("Copying a safe root should succeed");
+            match self.config.backup_mode {
+                BackupMode::Copy => self.registry.copy_database(root, backup(root)),
+                BackupMode::Snapshot => self.registry.backup_database(root, backup(root)),
+            }
+            .expect("Backing a safe root up should succeed");
         }
         for transfer in &transfers {
             self.replay(&workload.transaction, Some(transfer));
@@ -1513,6 +1551,7 @@ impl Chain<'_> {
             transactions_per_block: self.config.transactions_per_block,
             zipf_exponent: self.config.zipf_exponent,
             commit_type: self.config.commit_type,
+            backup_mode: self.config.backup_mode,
             blocks: self.times.len(),
             storage_access_critical_ms: mean(|times| times.storage_access),
             storage_access_catch_up_ms: mean(|times| times.merkle_catch_up),

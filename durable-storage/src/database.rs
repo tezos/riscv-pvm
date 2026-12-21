@@ -151,6 +151,66 @@ impl<KV: TreeBackedKeyValueStore> Database<KV, Normal> {
         })
     }
 
+    /// Create a copy of the current working state that is meant to be discarded, or restored from
+    /// with [`Database::try_restore_from`].
+    ///
+    /// The copy is what [`Database::try_clone_with`] makes. The store may make it cheaper to take,
+    /// at the cost of a full copy once it is used for anything but reading.
+    pub fn try_backup_with(
+        &self,
+        handle: &Handle,
+        repo: &KV::Repo,
+    ) -> Result<Self, OperationalError>
+    where
+        KV: BackgroundWriteableKeyValueStore,
+    {
+        self.inner.flush()?;
+
+        let persistent = KV::try_backup(&self.inner.persistent, repo)?;
+        let persistent = Arc::new(persistent);
+
+        let merkle = self.inner.merkle.clone_with(handle, persistent.clone())?;
+
+        Ok(Database {
+            inner: NormalImpl::new(persistent, merkle),
+        })
+    }
+
+    /// Roll this database back in place to the state of `backup`, if `backup` was taken from it
+    /// by [`Database::try_backup_with`] and the store can do so. Returns whether it did.
+    ///
+    /// If it did not, or on failure, both databases are unchanged, and the caller is left to
+    /// replace this one with `backup`.
+    pub(crate) fn try_restore_from(
+        &mut self,
+        handle: &Handle,
+        backup: &Self,
+    ) -> Result<bool, OperationalError>
+    where
+        KV: BackgroundWriteableKeyValueStore,
+    {
+        let persistent = self.inner.persistent.clone();
+        let mut buffered = backup.inner.buffered()?;
+
+        let layer = KV::try_restore(&persistent, &backup.inner.persistent, || {
+            // The commands still queued load values from the store, which is about to change.
+            self.inner.merkle.sync()?;
+            backup.inner.merkle.snapshot(persistent.clone())?()
+        })?;
+
+        let Some(layer) = layer else {
+            return Ok(false);
+        };
+
+        // The pending chunked write of this database is dropped, and that of `backup` kept.
+        let merkle = MerkleWorker::from_layer(handle, layer);
+        let pending = buffered.pending.take();
+        drop(buffered);
+        self.inner = NormalImpl::with_pending(persistent, merkle, pending);
+
+        Ok(true)
+    }
+
     /// Commit the current database state to the repository and return its commit identifier.
     ///
     /// The returned [`CommitId`] is derived from the Merkle root hash of the current working
@@ -772,11 +832,19 @@ struct NormalImpl<KV: ReadableKeyValueStore> {
 
 impl<KV: ReadableKeyValueStore> NormalImpl<KV> {
     fn new(persistent: Arc<KV>, merkle: KV::Merkle) -> Self {
+        Self::with_pending(persistent, merkle, None)
+    }
+
+    fn with_pending(
+        persistent: Arc<KV>,
+        merkle: KV::Merkle,
+        pending: Option<PendingChunkedWrite<KV>>,
+    ) -> Self {
         NormalImpl {
             persistent,
             merkle,
             buffered: Mutex::new(Buffered {
-                pending: None,
+                pending,
                 reading: None,
             }),
         }
@@ -1067,6 +1135,14 @@ impl<KV: BackgroundReadableKeyValueStore, M: DatabaseMode> Database<KV, M> {
             .expect("Persisted value should exist");
         assert_eq!(read, stored.len());
         assert_eq!(stored.as_slice(), expected);
+    }
+}
+
+#[cfg(test)]
+impl<KV: ReadableKeyValueStore> Database<KV, Normal> {
+    /// The store of the database.
+    pub(crate) fn store(&self) -> &Arc<KV> {
+        &self.inner.persistent
     }
 }
 
