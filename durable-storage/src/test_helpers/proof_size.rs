@@ -485,9 +485,10 @@ pub(crate) fn registry_operation_proof_size_bound<M: DatabaseReferenceModel>(
         RegistryOperation::GrowRegistry
         | RegistryOperation::ShrinkRegistry
         | RegistryOperation::ClearDatabase(_) => (1, BLIND_LEAF),
-        RegistryOperation::CopyDatabase(..) | RegistryOperation::MoveDatabase(..) => {
-            (2, 2 * BLIND_LEAF)
-        }
+        RegistryOperation::CopyDatabase(..)
+        | RegistryOperation::MoveDatabase(..)
+        | RegistryOperation::BackupDatabase(..)
+        | RegistryOperation::RestoreDatabase(..) => (2, 2 * BLIND_LEAF),
     };
 
     Some(registry_envelope(depth, touched_slots) + inner)

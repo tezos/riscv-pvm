@@ -99,6 +99,24 @@ A database that is never accessed, such as a copy you keep only to revert to, is
 A **read-only checkout** (`ReadOnlyPersistenceLayer`) instead opens the commit directory in place, without copying anything.
 It holds no Merkle tree, only the commit's root hash, so a read-only registry needs no Merkle Worker and no runtime thread.
 
+## Backups
+
+A copy kept only to revert to still costs a checkpoint, which is a few milliseconds of file system work whatever the database holds.
+`backup_database` and `restore_database` avoid it. They behave as `copy_database` and `move_database` do, with the same state hashes and proofs, but a backup starts as a view of its source:
+
+- **Taking** a backup takes a RocksDB snapshot of the source, which then records the keys it writes. No database is copied.
+- **Reading** a backup reads its source at the snapshot.
+- **Clearing** a backup releases the snapshot and the recorded keys, once its Merkle Worker has stopped.
+- **Restoring** a backup onto its source writes the snapshot's value back for each recorded key, in one write batch. Its cost grows with the keys written since the backup, and the size of their values, not with the size of the database.
+
+A source can have several backups at once, and each is restored independently of the others.
+
+A backup is given a database of its own, a checkpoint of the source with the recorded writes undone, when you write to it, or commit or clone the registry that holds it.
+It then costs what a copy does, and restoring it is a move, so clear a backup before committing where you can.
+Restoring or moving a backup to a database other than its source leaves it a view, which keeps its source's database open for as long as it stays one.
+
+In proof and verification modes, and with the in-memory backend, both operations are the copy and the move they stand for.
+
 ## Full commits of the Merkle store
 
 Database commits checkpoint values only; the Merkle store is synced on every commit, but it is the only copy of every node in the repository.

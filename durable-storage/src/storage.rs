@@ -106,6 +106,32 @@ pub trait WriteableKeyValueStore: ReadableKeyValueStore<Merkle = MerkleWorker<Se
     /// Attempt to make a copy of the key-value store.
     fn try_clone(&self, repo: &Self::Repo) -> Result<Self, OperationalError>;
 
+    /// Make a copy of the key-value store that is meant to be discarded or restored from.
+    ///
+    /// The copy holds what [`WriteableKeyValueStore::try_clone`] would. A backend may make it
+    /// cheaper to take, at the cost of a full copy once it is used for anything but reading.
+    ///
+    /// Must not be called while `this` is being written to.
+    fn try_backup(this: &Arc<Self>, repo: &Self::Repo) -> Result<Self, OperationalError> {
+        this.try_clone(repo)
+    }
+
+    /// Roll `this` back in place to the state held by `backup`, if `backup` was taken from it by
+    /// [`WriteableKeyValueStore::try_backup`] and the backend can do so.
+    ///
+    /// If so, `prepare` is called before `this` changes, and what it returns is returned. If not,
+    /// or on failure, `this` is unchanged.
+    ///
+    /// Must not be called while `this` is being written to.
+    fn try_restore<T>(
+        this: &Arc<Self>,
+        backup: &Self,
+        prepare: impl FnOnce() -> Result<T, OperationalError>,
+    ) -> Result<Option<T>, OperationalError> {
+        let _ = (this, backup, prepare);
+        Ok(None)
+    }
+
     /// Register a Merkle node body under its hash, with the edges into the children it names, as
     /// belonging to the commit at `seq`.
     ///

@@ -57,6 +57,8 @@ pub enum RegistryOperation {
     MoveDatabase(usize, usize),
     ClearDatabase(usize),
     CommitCheckoutRoundtrip,
+    BackupDatabase(usize, usize),
+    RestoreDatabase(usize, usize),
 }
 
 /// A proof recorded for a single provable [`RegistryOperation`]
@@ -79,6 +81,8 @@ pub enum RegistryOperationView {
     MoveDatabase(Index, Index),
     ClearDatabase(Index),
     CommitCheckoutRoundtrip,
+    BackupDatabase(Index, Index),
+    RestoreDatabase(Index, Index),
 }
 
 /// Turn a set of [`RegistryOperationView`]s into [`RegistryOperation`]s on the given keys
@@ -123,6 +127,12 @@ pub fn make_registry_operations(
             RegistryOperationView::CommitCheckoutRoundtrip => {
                 RegistryOperation::CommitCheckoutRoundtrip
             }
+            RegistryOperationView::BackupDatabase(src, dst) => {
+                RegistryOperation::BackupDatabase(src.index(len), dst.index(len))
+            }
+            RegistryOperationView::RestoreDatabase(src, dst) => {
+                RegistryOperation::RestoreDatabase(src.index(len), dst.index(len))
+            }
         })
         .collect()
 }
@@ -140,6 +150,10 @@ impl OperationView for RegistryOperationView {
             2 => (any::<Index>(), any::<Index>())
                 .prop_map(|(src, dst)| RegistryOperationView::MoveDatabase(src, dst)),
             1 => any::<Index>().prop_map(RegistryOperationView::ClearDatabase),
+            2 => (any::<Index>(), any::<Index>())
+                .prop_map(|(src, dst)| RegistryOperationView::BackupDatabase(src, dst)),
+            2 => (any::<Index>(), any::<Index>())
+                .prop_map(|(src, dst)| RegistryOperationView::RestoreDatabase(src, dst)),
         ]
     }
 
@@ -232,6 +246,18 @@ where
             registry
                 .move_database(*src, *dst)
                 .expect("Moving the database should be successful");
+            StepOutcome::Unit(Ok(()))
+        }
+        RegistryOperation::BackupDatabase(src, dst) => {
+            registry
+                .backup_database(*src, *dst)
+                .expect("Backing the database up should be successful");
+            StepOutcome::Unit(Ok(()))
+        }
+        RegistryOperation::RestoreDatabase(src, dst) => {
+            registry
+                .restore_database(*src, *dst)
+                .expect("Restoring the database should be successful");
             StepOutcome::Unit(Ok(()))
         }
     };
@@ -440,6 +466,26 @@ where
                 registry
                     .move_database(*src, *dst)
                     .expect("Moving the database should be successful");
+
+                if src != dst {
+                    registry_model[*dst] = std::mem::take(&mut registry_model[*src]);
+                }
+                Some(StepOutcome::Unit(Ok(())))
+            }
+            RegistryOperation::BackupDatabase(src, dst) => {
+                registry
+                    .backup_database(*src, *dst)
+                    .expect("Backing the database up should be successful");
+
+                if src != dst {
+                    registry_model[*dst] = registry_model[*src].clone();
+                }
+                Some(StepOutcome::Unit(Ok(())))
+            }
+            RegistryOperation::RestoreDatabase(src, dst) => {
+                registry
+                    .restore_database(*src, *dst)
+                    .expect("Restoring the database should be successful");
 
                 if src != dst {
                     registry_model[*dst] = std::mem::take(&mut registry_model[*src]);

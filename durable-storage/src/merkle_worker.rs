@@ -349,10 +349,6 @@ impl<KV> Command<KV> {
     }
 
     /// Construct a command that does nothing, other than signal it has been reached.
-    ///
-    /// Used in benchmarks in order to split the cost of waiting for the Merkle worker
-    /// to catch up from the cost of the blocking operation that is waiting for it.
-    #[cfg(test_utils)]
     fn new_sync() -> (impl FnOnce() -> Result<(), OperationalError>, Self) {
         let (sender, receiver) = oneshot::channel();
 
@@ -641,10 +637,6 @@ impl<KV> MerkleWorker<KV> {
     }
 
     /// Block until every command queued so far has been applied.
-    ///
-    /// Used in benchmarks in order to split the cost of waiting for the Merkle worker
-    /// to catch up from the cost of the blocking operation that is waiting for it.
-    #[cfg(test_utils)]
     pub(crate) fn sync(&self) -> Result<(), OperationalError> {
         let (receive, command) = Command::new_sync();
         self.sender

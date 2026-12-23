@@ -33,6 +33,11 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::RwLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use bincode::BorrowDecode;
 use bincode::Encode;
@@ -503,6 +508,7 @@ enum OpenAs {
 /// empty database that is replaced before it is used.
 #[derive(Debug)]
 struct LazyDb {
+    /// Only taken out when the layer is dropped: a [`SourceSnapshot`] may refer to it until then.
     instance: OnceCell<rocksdb::DB>,
     path: PathBuf,
     open_as: OpenAs,
@@ -535,17 +541,420 @@ impl LazyDb {
                 Ok(db)
             }
 
-            OpenAs::Checkpoint => rocksdb::DB::open_cf_descriptors(
-                &rocksdb_working_options(rocksdb_checkpoint_options()),
-                &self.path,
-                [
-                    ColumnFamilyDescriptor::new(KV_CF, rocksdb_checkpoint_options()),
-                    ColumnFamilyDescriptor::new(BLOB_CF, rocksdb_checkpoint_options()),
-                ],
-            )
-            .map_err(|error| OperationalError::OpenRocksDbFailed { error }),
+            OpenAs::Checkpoint => open_checkpoint(&self.path),
         })
     }
+}
+
+/// Open the checkpoint at `path` as a working database.
+fn open_checkpoint(path: &Path) -> Result<rocksdb::DB, OperationalError> {
+    rocksdb::DB::open_cf_descriptors(
+        &rocksdb_working_options(rocksdb_checkpoint_options()),
+        path,
+        [
+            ColumnFamilyDescriptor::new(KV_CF, rocksdb_checkpoint_options()),
+            ColumnFamilyDescriptor::new(BLOB_CF, rocksdb_checkpoint_options()),
+        ],
+    )
+    .map_err(|error| OperationalError::OpenRocksDbFailed { error })
+}
+
+/// Take a checkpoint of `db` at `path`.
+fn checkpoint_to(db: &rocksdb::DB, path: &Path) -> Result<(), OperationalError> {
+    // The checkpoint object is dropped before the path is used, as elsewhere in this crate.
+    Checkpoint::new(db)
+        .map_err(|error| OperationalError::CheckpointCreationFailed { error })?
+        .create_checkpoint(path)
+        .map_err(|error| OperationalError::CheckpointCreationFailed { error })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, OperationalError> {
+    mutex.lock().map_err(|_| OperationalError::LockPoisoned)
+}
+
+/// Which column family of a working database a key is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Column {
+    Values,
+    Blobs,
+}
+
+impl Column {
+    fn from_tag(tag: u8) -> Self {
+        if tag == Column::Values as u8 {
+            Column::Values
+        } else {
+            Column::Blobs
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Column::Values => KV_CF,
+            Column::Blobs => BLOB_CF,
+        }
+    }
+}
+
+/// Keys in the order they were recorded, some of them more than once.
+///
+/// Recording a key only appends it, as that is done for every write to a store that has a backup.
+/// Telling the keys apart is left to reading them, which is rare.
+#[derive(Debug, Default)]
+struct KeyLog {
+    /// For each key: its column, its length, then the key.
+    bytes: Vec<u8>,
+}
+
+impl KeyLog {
+    fn push(&mut self, column: Column, key: &[u8]) {
+        self.bytes.push(column as u8);
+        self.bytes.extend_from_slice(&key.len().to_ne_bytes());
+        self.bytes.extend_from_slice(key);
+    }
+
+    /// The keys recorded from `start` on, each with where it is in the log.
+    fn entries(&self, start: usize) -> impl Iterator<Item = (usize, Column, &[u8])> {
+        let mut at = start;
+
+        std::iter::from_fn(move || {
+            let (tag, rest) = self.bytes.get(at..)?.split_first()?;
+            let (length, rest) = rest.split_first_chunk()?;
+            let key = rest.get(..usize::from_ne_bytes(*length))?;
+
+            let entry = (at, Column::from_tag(*tag), key);
+            at += 1 + length.len() + key.len();
+            Some(entry)
+        })
+    }
+
+    /// The keys recorded from `start` on, each once.
+    fn distinct(&self, start: usize) -> Vec<(Column, &[u8])> {
+        let mut keys: Vec<_> = self
+            .entries(start)
+            .map(|(_, column, key)| (column, key))
+            .collect();
+
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+}
+
+/// What a store knows a backup taken of it as.
+type BackupId = u64;
+
+/// The keys a store has written since the backups that still read it were taken.
+#[derive(Debug, Default)]
+struct Recorded {
+    /// Empty while there is no such backup.
+    log: KeyLog,
+
+    /// The size of `log` past which its repeated keys are dropped, so that under a long-lived
+    /// backup it grows with the keys written rather than with the writes.
+    compact_past: usize,
+
+    /// Each backup, with where the keys written since it was taken start in `log`.
+    backups: Vec<(BackupId, usize)>,
+
+    next_id: BackupId,
+}
+
+impl Recorded {
+    /// The size below which repeated keys are not worth dropping.
+    const MIN_COMPACTION_SIZE: usize = 16 << 20;
+
+    /// Record that `key` is about to be written.
+    fn record(&mut self, column: Column, key: &[u8]) {
+        if self.backups.is_empty() {
+            return;
+        }
+
+        self.log.push(column, key);
+
+        if self.log.bytes.len() > self.compact_past.max(Self::MIN_COMPACTION_SIZE) {
+            self.compact();
+        }
+    }
+
+    /// Start recording for a backup taken now.
+    fn add_backup(&mut self) -> BackupId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.backups.push((id, self.log.bytes.len()));
+        id
+    }
+
+    /// Stop recording for a backup. Returns whether any is left.
+    fn remove_backup(&mut self, id: BackupId) -> bool {
+        self.backups.retain(|(backup, _)| *backup != id);
+
+        if self.backups.is_empty() {
+            self.compact_past = 0;
+
+            // The buffer is kept for the next backup, unless it is large.
+            if self.log.bytes.capacity() > Self::MIN_COMPACTION_SIZE {
+                self.log.bytes = Vec::new();
+            } else {
+                self.log.bytes.clear();
+            }
+        }
+
+        !self.backups.is_empty()
+    }
+
+    /// The keys written since a backup was taken, each once. `None` if it is not recorded for.
+    fn written_since(&self, id: BackupId) -> Option<Vec<(Column, &[u8])>> {
+        let (_, start) = self.backups.iter().find(|(backup, _)| *backup == id)?;
+        Some(self.log.distinct(*start))
+    }
+
+    /// Note that the store holds what a backup does again.
+    fn restored(&mut self, id: BackupId) {
+        let end = self.log.bytes.len();
+
+        for (backup, start) in &mut self.backups {
+            if *backup == id {
+                *start = end;
+            }
+        }
+    }
+
+    /// Keep only the last record of each key, which is the one every backup that needs the key
+    /// has in its part of the log.
+    fn compact(&mut self) {
+        let end = self.log.bytes.len();
+        let floor = self.backups.iter().map(|(_, start)| *start).min();
+        let floor = floor.unwrap_or(end);
+
+        let mut last = std::collections::HashMap::new();
+        for (at, column, key) in self.log.entries(floor) {
+            last.insert((column, key), at);
+        }
+
+        let mut compacted = KeyLog::default();
+        let mut moved = Vec::new();
+        for (at, column, key) in self.log.entries(floor) {
+            if last[&(column, key)] == at {
+                moved.push((at, compacted.bytes.len()));
+                compacted.push(column, key);
+            }
+        }
+
+        for (_, start) in &mut self.backups {
+            let kept = moved.partition_point(|(at, _)| *at < *start);
+            *start = moved.get(kept).map_or(compacted.bytes.len(), |(_, to)| *to);
+        }
+
+        self.compact_past = 2 * compacted.bytes.len();
+        self.log = compacted;
+    }
+}
+
+/// A snapshot of the database of another [`PersistenceLayer`].
+struct SourceSnapshot(rocksdb::Snapshot<'static>);
+
+impl SourceSnapshot {
+    /// Take a snapshot of `db`.
+    ///
+    /// # Safety
+    ///
+    /// `db` must stay where it is, open, for as long as the snapshot exists.
+    unsafe fn take(db: &rocksdb::DB) -> Self {
+        // SAFETY: Only the lifetime changes, and the caller keeps `db` alive for that long.
+        Self(unsafe {
+            std::mem::transmute::<rocksdb::Snapshot<'_>, rocksdb::Snapshot<'static>>(db.snapshot())
+        })
+    }
+
+    /// Options to read the database at the snapshot.
+    fn read_options(&self) -> rocksdb::ReadOptions {
+        let mut options = rocksdb::ReadOptions::default();
+        options.set_snapshot(&self.0);
+        options
+    }
+}
+
+impl std::fmt::Debug for SourceSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SourceSnapshot")
+            .field(&self.0.sequence_number())
+            .finish()
+    }
+}
+
+/// The layer a backup was taken of, as it was then.
+#[derive(Debug)]
+struct Source {
+    /// Declared before `layer`, whose database it refers to, so that it is dropped first.
+    snapshot: SourceSnapshot,
+
+    layer: Arc<PersistenceLayer>,
+}
+
+/// What makes a [`PersistenceLayer`] a backup of another, taken by
+/// [`WriteableKeyValueStore::try_backup`].
+///
+/// The backup has no database of its own to begin with. It reads its source as it was when the
+/// backup was taken, and the source records the keys it writes from then on. Those keys are what
+/// rolling the source back has to undo, and what giving the backup a database of its own has to
+/// undo in a checkpoint of the source.
+#[derive(Debug)]
+struct BackupOf {
+    /// `None` once the backup has a database of its own.
+    source: RwLock<Option<Source>>,
+
+    id: BackupId,
+}
+
+impl BackupOf {
+    fn source(&self) -> Result<std::sync::RwLockReadGuard<'_, Option<Source>>, OperationalError> {
+        self.source
+            .read()
+            .map_err(|_| OperationalError::LockPoisoned)
+    }
+
+    /// Look `key` up in the source as it was when the backup was taken.
+    ///
+    /// Returns `None` if the backup has been given a database of its own.
+    fn lookup(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let source = self.source()?;
+        let Some(source) = source.as_ref() else {
+            return Ok(None);
+        };
+
+        let db = source.layer.db()?;
+        let options = source.snapshot.read_options();
+        let outcome = match column {
+            Column::Values => db.get_pinned_opt(key, &options),
+            Column::Blobs => db.get_pinned_cf_opt(blob_cf_of(db), key, &options),
+        };
+
+        let value = found_or_missing(outcome, column.name(), key)?;
+        Ok(Some(value.to_vec()))
+    }
+
+    /// Give the backup a database of its own at `path`: a checkpoint of the source, in which the
+    /// writes made since the backup was taken are undone.
+    fn materialise(&self, path: &Path) -> Result<rocksdb::DB, OperationalError> {
+        let mut source = self
+            .source
+            .write()
+            .map_err(|_| OperationalError::LockPoisoned)?;
+
+        let Some(from) = source.as_ref() else {
+            return open_checkpoint(path);
+        };
+        let source_db = from.layer.db()?;
+
+        // Held throughout, so that the source writes nothing between the checkpoint and the undo.
+        let mut recorded = lock(&from.layer.recorded)?;
+
+        let materialised = (|| {
+            checkpoint_to(source_db, path)?;
+            let db = open_checkpoint(path)?;
+
+            if let Some(written) = recorded.written_since(self.id) {
+                undo_writes(source_db, &from.snapshot, &written, &db)?;
+            }
+
+            Ok(db)
+        })();
+
+        match materialised {
+            Ok(db) => {
+                from.layer.forget_backup(&mut recorded, self.id);
+                drop(recorded);
+                *source = None;
+                Ok(db)
+            }
+
+            Err(error) => {
+                // Left in place, it would fail the next attempt.
+                let _ = std::fs::remove_dir_all(path);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for BackupOf {
+    fn drop(&mut self) {
+        use std::sync::PoisonError;
+
+        // A poisoned lock still holds a consistent value.
+        let source = self
+            .source
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(source) = source.as_ref() {
+            let mut recorded = source
+                .layer
+                .recorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            source.layer.forget_backup(&mut recorded, self.id);
+        }
+    }
+}
+
+/// A value looked up in a [`PersistenceLayer`].
+enum Value<'db> {
+    Pinned(rocksdb::DBPinnableSlice<'db>),
+    Owned(Vec<u8>),
+}
+
+impl AsRef<[u8]> for Value<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Value::Pinned(value) => value,
+            Value::Owned(value) => value,
+        }
+    }
+}
+
+/// Write to `target` the value each of the `written` keys had in `source` at `snapshot`.
+fn undo_writes(
+    source: &rocksdb::DB,
+    snapshot: &SourceSnapshot,
+    written: &[(Column, impl AsRef<[u8]>)],
+    target: &rocksdb::DB,
+) -> Result<(), OperationalError> {
+    let options = snapshot.read_options();
+    let source_blobs = blob_cf_of(source);
+    let target_blobs = blob_cf_of(target);
+
+    let mut batch = rocksdb::WriteBatch::default();
+
+    for (column, key) in written {
+        let key = key.as_ref();
+
+        let value = match column {
+            Column::Values => source.get_pinned_opt(key, &options),
+            Column::Blobs => source.get_pinned_cf_opt(source_blobs, key, &options),
+        }
+        .map_err(|error| OperationalError::GetFailed {
+            column: column.name().to_owned(),
+            key: key.to_owned(),
+            error,
+        })?;
+
+        match (column, value) {
+            (Column::Values, Some(value)) => batch.put(key, value),
+            (Column::Values, None) => batch.delete(key),
+            (Column::Blobs, Some(value)) => batch.put_cf(target_blobs, key, value),
+            (Column::Blobs, None) => batch.delete_cf(target_blobs, key),
+        }
+    }
+
+    target
+        .write_opt(batch, &WORKING_WRITE_OPTIONS)
+        .map_err(|error| OperationalError::PutFailed {
+            column: KV_CF.to_owned(),
+            key: Vec::new(),
+            error,
+        })
 }
 
 /// Persistence layer for durable solution used by the RISC-V PVM.
@@ -569,9 +978,30 @@ pub struct PersistenceLayer {
     /// Shared by every database of the repository, so a node reached from several of them is stored
     /// once. See [`MerkleStore`].
     merkle: Arc<MerkleStore>,
+
+    /// Set if this is a backup of another layer. See [`BackupOf`].
+    backup_of: Option<BackupOf>,
+
+    /// The keys written since the backups of this layer that still read it were taken.
+    recorded: Mutex<Recorded>,
+
+    /// Whether there is such a backup, so that a write need not lock `recorded` to find out.
+    recording: AtomicBool,
 }
 
 impl PersistenceLayer {
+    /// A layer over the working database `db`, which is not a backup.
+    fn over(db: LazyDb, tempdir: TempDir, repo: &DirectoryManager) -> Self {
+        Self {
+            db,
+            _tempdir: tempdir,
+            merkle: repo.merkle_store().clone(),
+            backup_of: None,
+            recorded: Mutex::new(Recorded::default()),
+            recording: AtomicBool::new(false),
+        }
+    }
+
     fn clone_as_checkpoint(
         db: &rocksdb::DB,
         repo: &DirectoryManager,
@@ -581,21 +1011,60 @@ impl PersistenceLayer {
 
         // The checkpoint is taken now, as it is what fixes the state of the clone. Only opening it
         // is deferred.
-        Checkpoint::new(db)
-            .map_err(|error| OperationalError::CheckpointCreationFailed { error })?
-            .create_checkpoint(&checkpoint_path)
-            .map_err(|error| OperationalError::CheckpointCreationFailed { error })?;
+        checkpoint_to(db, &checkpoint_path)?;
 
-        Ok(Self {
-            db: LazyDb::new(checkpoint_path, OpenAs::Checkpoint),
-            _tempdir: tempdir,
-            merkle: repo.merkle_store().clone(),
-        })
+        Ok(Self::over(
+            LazyDb::new(checkpoint_path, OpenAs::Checkpoint),
+            tempdir,
+            repo,
+        ))
     }
 
     /// The working RocksDB instance, opening it if this is the first access.
+    ///
+    /// A backup is given a database of its own by its first access.
     fn db(&self) -> Result<&rocksdb::DB, OperationalError> {
-        self.db.get()
+        match &self.backup_of {
+            Some(backup_of) => self
+                .db
+                .instance
+                .get_or_try_init(|| backup_of.materialise(&self.db.path)),
+            None => self.db.get(),
+        }
+    }
+
+    /// Look `key` up, in the source if this is a backup with no database of its own.
+    fn lookup(&self, column: Column, key: &[u8]) -> Result<Value<'_>, Error> {
+        if let Some(backup_of) = &self.backup_of
+            && self.db.instance.get().is_none()
+            && let Some(value) = backup_of.lookup(column, key)?
+        {
+            return Ok(Value::Owned(value));
+        }
+
+        let db = self.db()?;
+        let value = match column {
+            Column::Values => get_from(db, key),
+            Column::Blobs => blob_get_from(db, key),
+        }?;
+
+        Ok(Value::Pinned(value))
+    }
+
+    /// Record that `key` is about to be written, if this layer has a backup that reads it.
+    fn record_write(&self, column: Column, key: &[u8]) -> Result<(), OperationalError> {
+        if self.recording.load(Ordering::Acquire) {
+            lock(&self.recorded)?.record(column, key);
+        }
+
+        Ok(())
+    }
+
+    /// Stop recording for the backup `id`, which no longer reads this layer.
+    fn forget_backup(&self, recorded: &mut Recorded, id: BackupId) {
+        if !recorded.remove_backup(id) {
+            self.recording.store(false, Ordering::Release);
+        }
     }
 
     fn blob_cf(&self) -> Result<&rocksdb::ColumnFamily, OperationalError> {
@@ -622,11 +1091,11 @@ impl ReadableKeyValueStore for PersistenceLayer {
     type Merkle = MerkleWorker<Self>;
 
     fn blob_get(&self, key: impl AsRef<[u8]>) -> Result<impl AsRef<[u8]>, Error> {
-        blob_get_from(self.db()?, key.as_ref())
+        self.lookup(Column::Blobs, key.as_ref())
     }
 
     fn get(&self, key: impl AsRef<[u8]>) -> Result<impl AsRef<[u8]>, Error> {
-        get_from(self.db()?, key.as_ref())
+        self.lookup(Column::Values, key.as_ref())
     }
 }
 
@@ -708,15 +1177,89 @@ impl WriteableKeyValueStore for PersistenceLayer {
         let tempdir = repo.temp_database_dir()?;
         let new_db_path = tempdir.path().join("checkpoint");
 
-        Ok(Self {
-            db: LazyDb::new(new_db_path, OpenAs::New),
-            _tempdir: tempdir,
-            merkle: repo.merkle_store().clone(),
-        })
+        Ok(Self::over(
+            LazyDb::new(new_db_path, OpenAs::New),
+            tempdir,
+            repo,
+        ))
     }
 
     fn try_clone(&self, repo: &Self::Repo) -> Result<Self, OperationalError> {
         Self::clone_as_checkpoint(self.db()?, repo)
+    }
+
+    fn try_backup(this: &Arc<Self>, repo: &Self::Repo) -> Result<Self, OperationalError> {
+        let db = this.db()?;
+        let tempdir = repo.temp_database_dir()?;
+        let path = tempdir.path().join("checkpoint");
+
+        let mut recorded = lock(&this.recorded)?;
+        let id = recorded.add_backup();
+        this.recording.store(true, Ordering::Release);
+
+        // SAFETY: The backup holds `this`, which owns `db`: the instance of a `LazyDb` stays in
+        // place once set, and is only taken out when the layer is dropped. The snapshot is
+        // dropped before the backup lets go of `this`.
+        let snapshot = unsafe { SourceSnapshot::take(db) };
+
+        Ok(Self {
+            db: LazyDb::new(path, OpenAs::Checkpoint),
+            _tempdir: tempdir,
+            merkle: repo.merkle_store().clone(),
+            backup_of: Some(BackupOf {
+                source: RwLock::new(Some(Source {
+                    snapshot,
+                    layer: this.clone(),
+                })),
+                id,
+            }),
+            recorded: Mutex::new(Recorded::default()),
+            recording: AtomicBool::new(false),
+        })
+    }
+
+    fn try_restore<T>(
+        this: &Arc<Self>,
+        backup: &Self,
+        prepare: impl FnOnce() -> Result<T, OperationalError>,
+    ) -> Result<Option<T>, OperationalError> {
+        let Some(backup_of) = &backup.backup_of else {
+            return Ok(None);
+        };
+
+        let source = backup_of.source()?;
+        let Some(source) = source
+            .as_ref()
+            .filter(|source| Arc::ptr_eq(&source.layer, this))
+        else {
+            return Ok(None);
+        };
+
+        let prepared = prepare()?;
+
+        let mut recorded = lock(&this.recorded)?;
+        let Some(written) = recorded.written_since(backup_of.id) else {
+            return Ok(None);
+        };
+        let written: Vec<(Column, Box<[u8]>)> = written
+            .into_iter()
+            .map(|(column, key)| (column, key.into()))
+            .collect();
+
+        // The other backups of this layer are owed the keys that the undo writes.
+        if recorded.backups.len() > 1 {
+            for (column, key) in &written {
+                recorded.record(*column, key);
+            }
+        }
+
+        let db = this.db()?;
+        undo_writes(db, &source.snapshot, &written, db)?;
+
+        // The backup stays one of this layer, which now holds what the backup does.
+        recorded.restored(backup_of.id);
+
+        Ok(Some(prepared))
     }
 
     fn node_store(
@@ -744,6 +1287,7 @@ impl WriteableKeyValueStore for PersistenceLayer {
         data: impl AsRef<[u8]>,
     ) -> Result<(), OperationalError> {
         let key = key.as_ref();
+        self.record_write(Column::Blobs, key)?;
         self.db()?
             .put_cf_opt(self.blob_cf()?, key, data.as_ref(), &WORKING_WRITE_OPTIONS)
             .map_err(|error| OperationalError::PutFailed {
@@ -755,6 +1299,7 @@ impl WriteableKeyValueStore for PersistenceLayer {
 
     fn blob_delete(&self, key: impl AsRef<[u8]>) -> Result<(), OperationalError> {
         let key = key.as_ref();
+        self.record_write(Column::Blobs, key)?;
         self.db()?
             .delete_cf_opt(self.blob_cf()?, key, &WORKING_WRITE_OPTIONS)
             .map_err(|error| OperationalError::DeleteFailed {
@@ -765,6 +1310,7 @@ impl WriteableKeyValueStore for PersistenceLayer {
     }
 
     fn set(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<(), OperationalError> {
+        self.record_write(Column::Values, key.as_ref())?;
         self.db()?
             .put_opt(key.as_ref(), value.as_ref(), &WORKING_WRITE_OPTIONS)
             .map_err(|error| OperationalError::PutFailed {
@@ -808,6 +1354,7 @@ impl WriteableKeyValueStore for PersistenceLayer {
         let payload = octez_riscv_data::serialisation::serialise(payload_struct)
             .expect("Merge operator serialisation should always succeed");
 
+        self.record_write(Column::Values, key.as_ref())?;
         self.db()?
             .merge_opt(key.as_ref(), payload, &WORKING_WRITE_OPTIONS)
             .map_err(|error| {
@@ -820,6 +1367,7 @@ impl WriteableKeyValueStore for PersistenceLayer {
     }
 
     fn delete(&self, key: impl AsRef<[u8]>) -> Result<(), OperationalError> {
+        self.record_write(Column::Values, key.as_ref())?;
         self.db()?
             .delete_opt(key.as_ref(), &WORKING_WRITE_OPTIONS)
             .map_err(|error| OperationalError::DeleteFailed {
@@ -960,18 +1508,14 @@ impl PersistentKeyValueStore for PersistenceLayer {
         let read_only_database = open_committed_read_only(commit_path)?;
 
         // Make a copy to ensure we're not modifying the commitment path's contents
-        let checkpoint = Checkpoint::new(&read_only_database)
-            .map_err(|error| OperationalError::CheckpointCreationFailed { error })?;
         let checkpoint_path = working_path.path().join("checkpoint");
-        checkpoint
-            .create_checkpoint(&checkpoint_path)
-            .map_err(|error| OperationalError::CheckpointCreationFailed { error })?;
+        checkpoint_to(&read_only_database, &checkpoint_path)?;
 
-        Ok(Self {
-            db: LazyDb::new(checkpoint_path, OpenAs::Checkpoint),
-            _tempdir: working_path,
-            merkle: repo.merkle_store().clone(),
-        })
+        Ok(Self::over(
+            LazyDb::new(checkpoint_path, OpenAs::Checkpoint),
+            working_path,
+            repo,
+        ))
     }
 
     fn checkout(repo: &DirectoryManager, id: &CommitId) -> Result<Self, OperationalError> {
@@ -999,6 +1543,14 @@ impl Drop for PersistenceLayer {
         if let Err(e) = rocksdb::DB::destroy(&options, db_path) {
             log::error!("Failed to destroy temporary rocksdb at {db_path:?}: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+impl PersistenceLayer {
+    /// Whether this is a backup with no database of its own, on disk or open.
+    pub(crate) fn reads_its_source(&self) -> bool {
+        self.backup_of.is_some() && self.db.instance.get().is_none() && !self.db.path.exists()
     }
 }
 
@@ -1308,6 +1860,456 @@ mod tests {
         // We created db_a with `new`, so dropping it should also delete its directory - if there are no checkpoints depending on it.
         drop(db_a);
         assert!(!path_a.exists());
+    }
+
+    fn assert_value(db: &impl ReadableKeyValueStore, key: &[u8], expected: &[u8]) {
+        let value = db.get(key).expect("The key should exist");
+        assert_eq!(value.as_ref(), expected);
+    }
+
+    /// The blobs [`seed`] writes, and the one [`modify`] adds.
+    fn seeded_blobs() -> [HashedData<&'static [u8]>; 3] {
+        [b"kept".as_slice(), b"dropped", b"added"].map(HashedData::from_data)
+    }
+
+    /// A layer holding a few values and blobs.
+    fn seed(repo: &DirectoryManager) -> Arc<PersistenceLayer> {
+        let layer = PersistenceLayer::new(repo).expect("Creating a layer should succeed");
+        let [kept, dropped, _added] = seeded_blobs();
+
+        for key in [b"set".as_slice(), b"deleted"] {
+            layer.set(key, b"before").expect("Setting should succeed");
+        }
+        layer
+            .set(b"written", b"be")
+            .expect("Setting should succeed");
+
+        for blob in [kept, dropped] {
+            layer
+                .blob_set(blob.hash(), blob.data())
+                .expect("Setting a blob should succeed");
+        }
+
+        Arc::new(layer)
+    }
+
+    /// Change everything [`seed`] wrote but one blob, and add a value and a blob.
+    fn modify(layer: &PersistenceLayer) {
+        let [_kept, dropped, added] = seeded_blobs();
+
+        layer.set(b"set", b"after").expect("Setting should succeed");
+        layer
+            .write(b"written", 2, b"fore")
+            .expect("Writing should succeed");
+        layer.delete(b"deleted").expect("Deleting should succeed");
+        layer
+            .set(b"added", b"after")
+            .expect("Setting should succeed");
+
+        layer
+            .blob_delete(dropped.hash())
+            .expect("Deleting a blob should succeed");
+        layer
+            .blob_set(added.hash(), added.data())
+            .expect("Setting a blob should succeed");
+    }
+
+    /// Assert that `layer` holds what [`seed`] wrote and nothing of [`modify`].
+    fn assert_seeded(layer: &PersistenceLayer) {
+        let [kept, dropped, added] = seeded_blobs();
+
+        assert_value(layer, b"set", b"before");
+        assert_value(layer, b"written", b"be");
+        assert_value(layer, b"deleted", b"before");
+        assert_key_missing(layer, b"added");
+
+        assert_blob_value(layer, &kept);
+        assert_blob_value(layer, &dropped);
+        assert_blob_missing(layer, added.hash());
+    }
+
+    /// Assert that `layer` holds what [`seed`] wrote as changed by [`modify`].
+    fn assert_modified(layer: &PersistenceLayer) {
+        let [kept, dropped, added] = seeded_blobs();
+
+        assert_value(layer, b"set", b"after");
+        assert_value(layer, b"written", b"before");
+        assert_key_missing(layer, b"deleted");
+        assert_value(layer, b"added", b"after");
+
+        assert_blob_value(layer, &kept);
+        assert_blob_missing(layer, dropped.hash());
+        assert_blob_value(layer, &added);
+    }
+
+    /// Whether `layer` records its writes for a backup.
+    fn records_writes(layer: &PersistenceLayer) -> bool {
+        layer.recording.load(Ordering::Acquire)
+    }
+
+    /// Roll `source` back to `backup` if it can be done in place. Returns whether it was.
+    fn restore(source: &Arc<PersistenceLayer>, backup: &PersistenceLayer) -> bool {
+        PersistenceLayer::try_restore(source, backup, || Ok(()))
+            .expect("Restoring should not fail")
+            .is_some()
+    }
+
+    #[test]
+    fn test_recorded_keys_are_those_written_since_each_backup() {
+        use Column::*;
+
+        let mut recorded = Recorded::default();
+
+        // Nothing is recorded without a backup.
+        recorded.record(Values, b"early");
+        assert!(recorded.log.bytes.is_empty());
+
+        let first = recorded.add_backup();
+        for key in [b"b".as_slice(), b"", b"a", b"b"] {
+            recorded.record(Values, key);
+        }
+        recorded.record(Blobs, b"a");
+
+        let second = recorded.add_backup();
+        recorded.record(Values, b"c");
+        recorded.record(Values, b"a");
+
+        let written = |recorded: &Recorded, id| {
+            let written = recorded
+                .written_since(id)
+                .expect("The backup is recorded for");
+            let written: Vec<_> = written
+                .into_iter()
+                .map(|(column, key)| (column, key.to_vec()))
+                .collect();
+            written
+        };
+        let keys = |keys: &[(Column, &[u8])]| -> Vec<(Column, Vec<u8>)> {
+            keys.iter()
+                .map(|(column, key)| (*column, key.to_vec()))
+                .collect()
+        };
+
+        assert_eq!(
+            written(&recorded, first),
+            keys(&[
+                (Values, b""),
+                (Values, b"a"),
+                (Values, b"b"),
+                (Values, b"c"),
+                (Blobs, b"a")
+            ])
+        );
+        assert_eq!(
+            written(&recorded, second),
+            keys(&[(Values, b"a"), (Values, b"c")])
+        );
+
+        recorded.restored(first);
+        assert!(written(&recorded, first).is_empty());
+        assert_eq!(
+            written(&recorded, second),
+            keys(&[(Values, b"a"), (Values, b"c")])
+        );
+
+        assert!(recorded.remove_backup(first));
+        assert!(recorded.written_since(first).is_none());
+        assert!(!recorded.remove_backup(second));
+        assert!(recorded.log.bytes.is_empty());
+    }
+
+    #[test]
+    fn test_recorded_keys_grow_with_the_keys_rather_than_with_the_writes() {
+        let key = |key: u8| [key; 32];
+        let distinct = |recorded: &Recorded, id| -> Vec<u8> {
+            let written = recorded
+                .written_since(id)
+                .expect("The backup is recorded for");
+            written.into_iter().map(|(_, key)| key[0]).collect()
+        };
+
+        let mut recorded = Recorded::default();
+
+        let first = recorded.add_backup();
+        for early in 0..100 {
+            recorded.record(Column::Values, &key(early));
+        }
+
+        // The second backup is owed none of the keys written before it, however they are kept.
+        let second = recorded.add_backup();
+        let mut pushed = 0;
+        while pushed <= 4 * Recorded::MIN_COMPACTION_SIZE {
+            for late in 50..150 {
+                recorded.record(Column::Values, &key(late));
+                pushed += 32;
+            }
+        }
+
+        assert!(recorded.log.bytes.len() <= 2 * Recorded::MIN_COMPACTION_SIZE);
+        assert_eq!(distinct(&recorded, first), (0..150).collect::<Vec<_>>());
+        assert_eq!(distinct(&recorded, second), (50..150).collect::<Vec<_>>());
+
+        // Nor is a backup that was restored.
+        recorded.restored(first);
+        while pushed <= 8 * Recorded::MIN_COMPACTION_SIZE {
+            for late in 100..120 {
+                recorded.record(Column::Values, &key(late));
+                pushed += 32;
+            }
+        }
+
+        assert_eq!(distinct(&recorded, first), (100..120).collect::<Vec<_>>());
+        assert_eq!(distinct(&recorded, second), (50..150).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_backup_reads_its_source_as_it_was() {
+        let (_keepalive, repo) = setup_repo();
+        let source = seed(&repo);
+
+        let backup = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        assert_seeded(&backup);
+
+        modify(&source);
+
+        assert_modified(&source);
+        assert_seeded(&backup);
+        assert!(backup.reads_its_source());
+    }
+
+    #[test]
+    fn test_restore_undoes_the_writes_made_since_the_backup() {
+        let (_keepalive, repo) = setup_repo();
+        let source = seed(&repo);
+
+        let backup = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        modify(&source);
+
+        assert!(restore(&source, &backup));
+        assert_seeded(&source);
+
+        // The backup is still one of the source.
+        modify(&source);
+        assert_seeded(&backup);
+        assert!(backup.reads_its_source());
+
+        assert!(restore(&source, &backup));
+        assert_seeded(&source);
+    }
+
+    #[test]
+    fn test_restore_is_refused_for_another_layer() {
+        let (_keepalive, repo) = setup_repo();
+        let source = seed(&repo);
+        let other = seed(&repo);
+
+        let backup = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        let clone = source.try_clone(&repo).expect("Cloning should succeed");
+        modify(&source);
+        modify(&other);
+
+        assert!(!restore(&other, &backup));
+        assert!(!restore(&source, &clone));
+        assert_modified(&other);
+        assert_modified(&source);
+    }
+
+    #[test]
+    fn test_backup_gets_a_database_of_its_own_once_written_to() {
+        let (_keepalive, repo) = setup_repo();
+        let source = seed(&repo);
+
+        let backup = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        modify(&source);
+        assert!(records_writes(&source));
+
+        backup
+            .set(b"own", b"value")
+            .expect("Setting should succeed");
+
+        assert!(!backup.reads_its_source());
+        assert_seeded(&backup);
+        assert_value(&backup, b"own", b"value");
+        assert_key_missing(&*source, b"own");
+
+        // The two are independent from then on.
+        source
+            .set(b"set", b"later")
+            .expect("Setting should succeed");
+        assert!(!records_writes(&source));
+        assert_seeded(&backup);
+
+        assert!(!restore(&source, &backup));
+        assert_value(&*source, b"set", b"later");
+    }
+
+    #[test]
+    fn test_committing_a_backup_commits_what_it_holds() {
+        let (_keepalive, repo) = setup_repo();
+        let source = seed(&repo);
+
+        let backup = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        modify(&source);
+
+        let commit_id = CommitId::from(Hash::hash_bytes(b"backup"));
+        backup
+            .commit(&repo, &commit_id)
+            .expect("Committing should succeed");
+
+        let restored =
+            PersistenceLayer::checkout(&repo, &commit_id).expect("Checking out should succeed");
+        assert_seeded(&restored);
+        assert_modified(&source);
+    }
+
+    #[test]
+    fn test_cloning_a_backup_clones_what_it_holds() {
+        let (_keepalive, repo) = setup_repo();
+        let source = seed(&repo);
+
+        let backup = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        modify(&source);
+
+        let clone = backup.try_clone(&repo).expect("Cloning should succeed");
+        modify(&backup);
+
+        assert_seeded(&clone);
+        assert_modified(&backup);
+    }
+
+    #[test]
+    fn test_source_stops_recording_once_its_backup_is_dropped() {
+        let (_keepalive, repo) = setup_repo();
+        let source = seed(&repo);
+
+        let backup = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        source
+            .set(b"set", b"after")
+            .expect("Setting should succeed");
+        assert!(records_writes(&source));
+
+        drop(backup);
+        source
+            .set(b"set", b"later")
+            .expect("Setting should succeed");
+        assert!(!records_writes(&source));
+
+        // The next backup is again one that reads its source.
+        let backup = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        source.set(b"set", b"last").expect("Setting should succeed");
+        assert!(backup.reads_its_source());
+        assert_value(&backup, b"set", b"later");
+    }
+
+    #[test]
+    fn test_backups_of_one_source_are_independent() {
+        let (_keepalive, repo) = setup_repo();
+        let source = seed(&repo);
+
+        let first = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        source
+            .set(b"set", b"between")
+            .expect("Setting should succeed");
+        let second = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        modify(&source);
+
+        assert!(first.reads_its_source());
+        assert!(second.reads_its_source());
+        assert_seeded(&first);
+        assert_value(&second, b"set", b"between");
+        assert_value(&second, b"deleted", b"before");
+
+        // Restoring one leaves the other a backup of what it was taken of.
+        assert!(restore(&source, &first));
+        assert_seeded(&source);
+        assert_value(&second, b"set", b"between");
+
+        assert!(restore(&source, &second));
+        assert_value(&*source, b"set", b"between");
+        assert_value(&*source, b"deleted", b"before");
+        assert_key_missing(&*source, b"added");
+        assert_seeded(&first);
+
+        assert!(restore(&source, &first));
+        assert_seeded(&source);
+    }
+
+    #[test]
+    fn test_backup_lets_go_of_its_source_once_it_has_a_database() {
+        let (_keepalive, repo) = setup_repo();
+        let source = seed(&repo);
+
+        let backup = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        assert_eq!(Arc::strong_count(&source), 2);
+
+        backup
+            .set(b"own", b"value")
+            .expect("Setting should succeed");
+        assert_eq!(Arc::strong_count(&source), 1);
+    }
+
+    #[test]
+    fn test_restore_prepares_only_when_it_rolls_back() {
+        let (_keepalive, repo) = setup_repo();
+        let source = seed(&repo);
+        let other = seed(&repo);
+
+        let backup = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        modify(&source);
+
+        let refused = PersistenceLayer::try_restore(&other, &backup, || -> Result<(), _> {
+            panic!("Nothing is to be prepared for a restore that is refused")
+        });
+        assert!(refused.expect("Should not fail").is_none());
+
+        // A failure to prepare leaves the source as it is.
+        let failed = PersistenceLayer::try_restore(&source, &backup, || {
+            Err::<(), _>(OperationalError::LockPoisoned)
+        });
+        assert!(matches!(failed, Err(OperationalError::LockPoisoned)));
+        assert_modified(&source);
+
+        let prepared = PersistenceLayer::try_restore(&source, &backup, || Ok(7));
+        assert_eq!(prepared.expect("Should not fail"), Some(7));
+        assert_seeded(&source);
+    }
+
+    #[test]
+    fn test_backup_outlives_the_handle_to_its_source() {
+        let (_keepalive, repo) = setup_repo();
+        let source = seed(&repo);
+
+        let backup = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        modify(&source);
+        drop(source);
+
+        assert_seeded(&backup);
+
+        backup
+            .set(b"own", b"value")
+            .expect("Setting should succeed");
+        assert_seeded(&backup);
+        assert_value(&backup, b"own", b"value");
+    }
+
+    #[test]
+    fn test_backup_of_a_backup() {
+        let (_keepalive, repo) = setup_repo();
+        let source = seed(&repo);
+
+        let first = PersistenceLayer::try_backup(&source, &repo).expect("Backup should succeed");
+        let first = Arc::new(first);
+        modify(&source);
+
+        let second = PersistenceLayer::try_backup(&first, &repo).expect("Backup should succeed");
+        modify(&first);
+
+        assert!(second.reads_its_source());
+        assert_seeded(&second);
+
+        assert!(restore(&first, &second));
+        assert_seeded(&first);
+        assert_modified(&source);
     }
 
     #[test]
