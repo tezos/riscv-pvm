@@ -75,6 +75,8 @@ enum CommitType {
     Full,
     Async,
     AsyncThenFull,
+    Partial,
+    PartialThenFull,
 }
 
 impl CommitType {
@@ -84,6 +86,8 @@ impl CommitType {
             CommitType::Full => "full",
             CommitType::Async => "async",
             CommitType::AsyncThenFull => "async_then_full",
+            CommitType::Partial => "partial",
+            CommitType::PartialThenFull => "partial_then_full",
         }
     }
 }
