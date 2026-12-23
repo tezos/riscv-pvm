@@ -115,7 +115,8 @@ space-metrics-long: build-gc-space
 	@cargo run -p bench-metrics -- --shape long $(MARKDOWN) space $(SPACE_SAMPLES)
 
 # Block timings and throughput of the Etherlink lifecycle benchmark, for blocks of 10,000 transfers
-# between accounts drawn uniformly (Zipf exponent 0) and skewed (0.7). Intended to be driven by
+# between accounts drawn uniformly (Zipf exponent 0) and skewed (0.7), with full commits and
+# asynchronous ones ending in a full commit. Intended to be driven by
 # scripts/ci-etherlink-lifecycle-bench.sh on the reference machine: timings measured anywhere else
 # are noise.
 #
@@ -124,10 +125,12 @@ space-metrics-long: build-gc-space
 etherlink-lifecycle-metrics:
 	@rm -f $(ETHERLINK_SAMPLES)
 	@BLOCK_COUNT=0 WARM_UP_BLOCKS=0 $(ETHERLINK_BENCH)
-	@for zipf in 0 0.7; do \
-		$(DROP_PAGE_CACHE) || exit 1; \
-		PAGE_CACHE_DROPPED=1 TRANSACTIONS_PER_BLOCK=10000 ZIPF_EXPONENT=$$zipf \
-			JSON_OUT=$(ETHERLINK_SAMPLES) $(ETHERLINK_BENCH) || exit 1; \
+	@for commit_type in full async_then_full; do \
+		for zipf in 0 0.7; do \
+			$(DROP_PAGE_CACHE) || exit 1; \
+			PAGE_CACHE_DROPPED=1 TRANSACTIONS_PER_BLOCK=10000 ZIPF_EXPONENT=$$zipf \
+				COMMIT_TYPE=$$commit_type JSON_OUT=$(ETHERLINK_SAMPLES) $(ETHERLINK_BENCH) || exit 1; \
+		done; \
 	done
 	@cargo run -p bench-metrics -- $(MARKDOWN) etherlink-lifecycle $(ETHERLINK_SAMPLES)
 
