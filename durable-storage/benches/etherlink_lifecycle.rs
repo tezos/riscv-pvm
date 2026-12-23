@@ -13,12 +13,12 @@
 //! keyspaces are prepopulated but never touched afterwards.
 //!
 //! As the kernel does with the Tezos runtime enabled, each block copies the four world-state and
-//! accounts keyspaces into `/tmp` mirrors (further databases of the registry) after its setup,
-//! runs against the mirrors, and moves them back at its end.
+//! accounts keyspaces into `/tmp` backups (further databases of the registry) after its setup, so
+//! that it could revert. It runs against the originals, and clears the backups at its end.
 //!
 //! A number of warm-up blocks are run, then the measured ones, all on one chain. Each block is
 //! timed in parts: storage access, split into its critical part (replaying its accesses, and
-//! copying and moving the mirrors) and the catch-up (waiting for the accounts keyspaces' Merkle
+//! copying and clearing the backups) and the catch-up (waiting for the accounts keyspaces' Merkle
 //! workers to apply the block's writes, if they are hashed), and the end of the block: hashing the
 //! two accounts keyspaces (as the kernel does for its state roots), if enabled, and committing the
 //! registry, if the block is one that commits. Checkouts and garbage collections, with their
@@ -54,6 +54,13 @@
 //! - `GC_INTERVAL_BLOCKS`: collect garbage every this many blocks. `0` never collects. Must be a
 //!   multiple of `COMMIT_INTERVAL_BLOCKS`.
 //! - `GC_KEEP_COMMITS`: how many of the most recent commits a collection retains.
+//! - `ZIPF_EXPONENT`: draw the senders and recipients of transfers from a Zipf distribution of
+//!   this exponent over the accounts, rather than uniformly. Popular accounts are spread across the
+//!   key space, as each account's keys are derived from its rank.
+//! - `JSON_OUT`: append the means of the timed parts and the throughput to this file, as one line
+//!   of JSON per run.
+//! - `PAGE_CACHE_DROPPED`: set by a caller that dropped the page cache before the run, so that
+//!   reusing the prepopulated repository does not warn of a warm cache.
 //! - `ETH_ACCOUNT_COUNT`, `EVM_WORLD_STATE_KEYS_COUNT`, `TEZ_ACCOUNTS_KEYS_COUNT`,
 //!   `TEZ_WORLD_STATE_KEYS_COUNT`: prepopulation sizes.
 //! - `ETHERLINK_BENCH_DIR`: where the repositories live. Nothing else in it is touched. The run's
@@ -69,10 +76,10 @@
 //!     --keep-prepopulated-context
 //! ```
 //!
-//! A kept repository is reused on its prepopulation sizes alone. Should the derivation of the
-//! accounts change in the meantime, the replay fails on the first account it does not find, and
-//! the kept repository must be deleted. The trace itself reads keys it has deleted, so a missing
-//! fixed key is tolerated, as the kernel does.
+//! A kept repository is reused if it was built with the same prepopulation sizes and holds the
+//! accounts the benchmark derives; otherwise it is deleted and built again. A change to the storage
+//! format is not detected, so the kept repository must then be deleted. The trace itself reads keys
+//! it has deleted, so a missing fixed key is tolerated, as the kernel does.
 //!
 //! Hard-linked files share the operating system's page cache, so a run reusing the prepopulated
 //! repository reads what earlier runs left cached. Storage access and hashing, which load nodes
@@ -89,6 +96,7 @@ mod registry_common;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::hint::black_box;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -136,22 +144,22 @@ const DATABASE_NAMES: [&str; DATABASE_COUNT] = [
     "/tez/tez_accounts",
     "/tez/world_state",
 ];
-/// The databases the kernel copies into `/tmp` mirrors for each block, so that it can revert it.
+/// The databases the kernel copies into `/tmp` backups for each block, so that it can revert it.
 const SAFE_ROOTS: [usize; 4] = [
     ETH_ACCOUNTS_DB,
     EVM_WORLD_STATE_DB,
     TEZ_ACCOUNTS_DB,
     TEZ_WORLD_STATE_DB,
 ];
-/// The prepopulated databases, followed by the `/tmp` mirrors of [`SAFE_ROOTS`].
+/// The prepopulated databases, followed by the `/tmp` backups of [`SAFE_ROOTS`].
 const REGISTRY_SIZE: usize = DATABASE_COUNT + SAFE_ROOTS.len();
 
-/// The index of the `/tmp` mirror of the safe root `database`.
-fn mirror(database: usize) -> usize {
+/// The index of the `/tmp` backup of the safe root `database`.
+fn backup(database: usize) -> usize {
     let position = SAFE_ROOTS
         .iter()
         .position(|&root| root == database)
-        .expect("Only safe roots have mirrors");
+        .expect("Only safe roots have backups");
     DATABASE_COUNT + position
 }
 
@@ -195,6 +203,15 @@ const RUN_DIR: &str = "run";
 const ACCOUNT_INFO_SIZE: usize = 77;
 const BALANCE_SIZE: usize = 32;
 
+fn env_f64(name: &str) -> Option<f64> {
+    let value = std::env::var(name).ok()?;
+    Some(
+        value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name} must be a number")),
+    )
+}
+
 fn env_bool(name: &str, default: bool) -> bool {
     match std::env::var(name).as_deref() {
         Ok("1" | "true") => true,
@@ -222,6 +239,8 @@ struct Config {
     hash_state_roots: bool,
     gc_interval_blocks: usize,
     gc_keep_commits: usize,
+    /// `None` to draw accounts uniformly.
+    zipf_exponent: Option<f64>,
     shape: Shape,
 }
 
@@ -271,6 +290,25 @@ impl Config {
         eprintln!("  GC                       {gc}");
     }
 
+    /// Describe how accounts are drawn.
+    fn print_accounts(&self, accounts: &Accounts) {
+        let description = match (self.zipf_exponent, accounts) {
+            (Some(exponent), Accounts::Zipf { cdf }) => {
+                let share = |count: usize| 100.0 * cdf[count.max(1) - 1] / cdf[cdf.len() - 1];
+                let count = cdf.len();
+                format!(
+                    "Zipf, exponent {exponent} (draws of the top 0.01%, 1% and 10% of accounts: \
+                     {:.1}%, {:.1}%, {:.1}%)",
+                    share(count / 10_000),
+                    share(count / 100),
+                    share(count / 10),
+                )
+            }
+            _ => "uniform".to_owned(),
+        };
+        eprintln!("  accounts                 {description}");
+    }
+
     fn from_env() -> Self {
         let config = Self {
             block_count: env_usize("BLOCK_COUNT", BLOCK_COUNT),
@@ -284,6 +322,7 @@ impl Config {
             hash_state_roots: env_bool("HASH_STATE_ROOTS", HASH_STATE_ROOTS),
             gc_interval_blocks: env_usize("GC_INTERVAL_BLOCKS", GC_INTERVAL_BLOCKS),
             gc_keep_commits: env_usize("GC_KEEP_COMMITS", GC_KEEP_COMMITS),
+            zipf_exponent: env_f64("ZIPF_EXPONENT"),
             shape: Shape {
                 eth_account_count: env_usize("ETH_ACCOUNT_COUNT", ETH_ACCOUNT_COUNT),
                 evm_world_state_keys_count: env_usize(
@@ -352,6 +391,30 @@ impl Account {
             balance: key(&format!("/{TRACE_ERC20}/storage/{}", hex::encode(slot))),
         }
     }
+}
+
+/// The means over the measured blocks of a run, as written to `JSON_OUT`.
+#[derive(Serialize)]
+struct Summary {
+    transactions_per_block: usize,
+    zipf_exponent: Option<f64>,
+    blocks: usize,
+    storage_access_critical_ms: f64,
+    storage_access_catch_up_ms: f64,
+    hashing_ms: f64,
+    /// `None` if no measured block commits.
+    commit_ms: Option<f64>,
+    end_of_block_ms: f64,
+    block_ms: f64,
+    transactions_per_second: f64,
+}
+
+/// The mean of `samples` in milliseconds, if there are any.
+fn mean_millis(samples: impl Iterator<Item = Duration>) -> Option<f64> {
+    let (count, total) = samples.fold((0u32, Duration::ZERO), |(count, total), sample| {
+        (count + 1, total + sample)
+    });
+    (count > 0).then(|| millis(total / count))
 }
 
 fn print_stats(name: &str, samples: impl Iterator<Item = Duration>) {
@@ -424,8 +487,6 @@ impl Access {
 /// A trace operation mapped onto a database of the registry.
 struct Step {
     database: usize,
-    /// Whether the access goes to the `/tmp` mirror of `database`.
-    mirrored: bool,
     key: KeyTemplate,
     access: Access,
     growth: Growth,
@@ -457,9 +518,12 @@ impl Growth {
 impl Step {
     /// Map a recorded operation from the trace's single-tree layout onto the registry.
     ///
-    /// Returns `None` for operations with no counterpart: the copy into the `/tmp` mirror (which
-    /// the block makes itself), the trace's own hash (replaced by `HASH_STATE_ROOTS`), and
-    /// the code reference count writes (which the kernel only makes on deployment).
+    /// The trace runs each block against the `/tmp` copies; those accesses are mapped onto the
+    /// originals.
+    ///
+    /// Returns `None` for operations with no counterpart: the copy into `/tmp` (which the block
+    /// makes itself), the trace's own hash (replaced by `HASH_STATE_ROOTS`), and the code
+    /// reference count writes (which the kernel only makes on deployment).
     fn from_trace(operation: SerialisedOperation) -> Option<Self> {
         let (key, access) = match Operation::from(operation) {
             Operation::Clone | Operation::Hash => return None,
@@ -470,7 +534,6 @@ impl Step {
             Operation::Write { key, size } => (key, Access::Write(size)),
         };
         let path = std::str::from_utf8(key.as_ref()).expect("Trace paths should be UTF-8");
-        let in_tmp = path.starts_with("/tmp");
         let growth = match path.strip_prefix("/tmp").unwrap_or(path) {
             "/evm/blueprints/0/0"
             | "/evm/world_state/blocks/current/transactions_receipts"
@@ -525,7 +588,6 @@ impl Step {
 
         Some(Step {
             database,
-            mirrored: in_tmp && SAFE_ROOTS.contains(&database),
             key,
             access,
             growth,
@@ -677,11 +739,13 @@ fn prepopulated(bench_dir: &Path, config: &Config, workload: &Workload) -> Manif
                 "Reusing the prepopulated repository at {}.",
                 repo_dir.display()
             );
-            eprintln!(
-                "Warning: earlier runs may have left it in the page cache, which speeds up storage \
-                 access and hashing. Discard a first run, or drop the page cache, before \
-                 comparing runs."
-            );
+            if !env_bool("PAGE_CACHE_DROPPED", false) {
+                eprintln!(
+                    "Warning: earlier runs may have left it in the page cache, which speeds up \
+                     storage access and hashing. Discard a first run, or drop the page cache, \
+                     before comparing runs."
+                );
+            }
             return manifest;
         }
         Some(manifest) if manifest.shape != shape => Some(format!(
@@ -702,6 +766,14 @@ fn prepopulated(bench_dir: &Path, config: &Config, workload: &Workload) -> Manif
         );
     }
 
+    build_prepopulated(bench_dir, config, workload)
+}
+
+/// Build the prepopulated repository in `bench_dir`, replacing any that is there.
+fn build_prepopulated(bench_dir: &Path, config: &Config, workload: &Workload) -> Manifest {
+    let manifest_path = bench_dir.join(PREPOPULATED_MANIFEST);
+    let repo_dir = bench_dir.join(PREPOPULATED_DIR);
+
     // The manifest goes first, so that an interruption leaves no manifest naming a partial repository.
     remove_file(&manifest_path);
     remove_dir(&repo_dir);
@@ -713,6 +785,16 @@ fn prepopulated(bench_dir: &Path, config: &Config, workload: &Workload) -> Manif
     serde_json::to_writer_pretty(file, &manifest).expect("Writing the manifest should succeed");
 
     manifest
+}
+
+/// Build the run's repository from the prepopulated one, and check its registry out.
+fn open_run(bench_dir: &BenchDir, manifest: &Manifest) -> (DirectoryManager, Reg) {
+    let run_dir = bench_dir.run();
+    build_run_repo(&bench_dir.path.join(PREPOPULATED_DIR), &run_dir);
+    let repo = DirectoryManager::new(&run_dir).expect("Failed to create directory manager");
+    let registry = Reg::checkout(repo.clone(), manifest.commit_id)
+        .expect("Checking out the prepopulated commit should succeed");
+    (repo, registry)
 }
 
 /// Build the run's repository at `run_dir` from the prepopulated one at `prepopulated_dir`.
@@ -763,6 +845,64 @@ fn link_tree(from: &Path, to: &Path) {
     }
 }
 
+/// How the accounts of transfers are drawn, by index.
+enum Accounts {
+    Uniform {
+        count: usize,
+    },
+    /// The cumulative weights of the accounts, `1 / rank^exponent` for the account of index
+    /// `rank - 1`.
+    Zipf {
+        cdf: Vec<f64>,
+    },
+}
+
+impl Accounts {
+    fn new(config: &Config) -> Self {
+        let count = config.shape.eth_account_count;
+        match config.zipf_exponent {
+            None => Accounts::Uniform { count },
+            Some(exponent) => {
+                assert!(exponent >= 0.0, "ZIPF_EXPONENT must not be negative");
+                let mut total = 0.0;
+                let cdf = (1..=count)
+                    .map(|rank| {
+                        total += (rank as f64).powf(-exponent);
+                        total
+                    })
+                    .collect();
+                Accounts::Zipf { cdf }
+            }
+        }
+    }
+
+    fn draw(&self, rng: &mut impl Rng) -> usize {
+        match self {
+            Accounts::Uniform { count } => rng.random_range(0..*count),
+            Accounts::Zipf { cdf } => {
+                let point = rng.random::<f64>() * cdf[cdf.len() - 1];
+                cdf.partition_point(|&weight| weight <= point)
+                    .min(cdf.len() - 1)
+            }
+        }
+    }
+
+    /// Draw a sender and a distinct recipient.
+    fn draw_transfer(&self, rng: &mut impl Rng) -> Transfer {
+        let sender = self.draw(rng);
+        let recipient = loop {
+            let recipient = self.draw(rng);
+            if recipient != sender {
+                break recipient;
+            }
+        };
+        Transfer {
+            sender: Account::new(sender),
+            recipient: Account::new(recipient),
+        }
+    }
+}
+
 /// The keys of the transfer being replayed.
 struct Transfer {
     sender: Account,
@@ -784,6 +924,7 @@ struct Chain<'a> {
     block_number: usize,
     blocks_since_checkout: usize,
     rng: ThreadRng,
+    accounts: Accounts,
     /// The timed parts of the measured blocks.
     times: Vec<BlockTimes>,
     /// The checkouts before the measured blocks.
@@ -795,7 +936,7 @@ struct Chain<'a> {
 /// The timed parts of a block.
 struct BlockTimes {
     /// The critical part of storage access: replaying the block, copying the safe roots into their
-    /// mirrors and promoting them back.
+    /// backups and clearing those.
     storage_access: Duration,
     /// The catch-up part of storage access: waiting for the accounts keyspaces' Merkle trees to
     /// apply the block's writes, before hashing.
@@ -852,29 +993,25 @@ impl Chain<'_> {
         }
 
         let workload = self.workload;
+        let transfers: Vec<Transfer> = (0..self.config.transactions_per_block)
+            .map(|_| self.accounts.draw_transfer(&mut self.rng))
+            .collect();
         let start = Instant::now();
         self.replay(&workload.setup, None);
         // The kernel copies the safe roots at the end of the setup, where the trace has its copy.
         for root in SAFE_ROOTS {
             self.registry
-                .copy_database(root, mirror(root))
+                .copy_database(root, backup(root))
                 .expect("Copying a safe root should succeed");
         }
-        for _ in 0..self.config.transactions_per_block {
-            let account_count = self.config.shape.eth_account_count;
-            let sender = self.rng.random_range(0..account_count);
-            let recipient = (sender + self.rng.random_range(1..account_count)) % account_count;
-            let transfer = Transfer {
-                sender: Account::new(sender),
-                recipient: Account::new(recipient),
-            };
-            self.replay(&workload.transaction, Some(&transfer));
+        for transfer in &transfers {
+            self.replay(&workload.transaction, Some(transfer));
         }
         self.replay(&workload.block_creation, None);
         for root in SAFE_ROOTS {
             self.registry
-                .move_database(mirror(root), root)
-                .expect("Promoting a safe root should succeed");
+                .clear_database(backup(root))
+                .expect("Clearing a backup should succeed");
         }
         let storage_access = start.elapsed();
 
@@ -1015,6 +1152,39 @@ impl Chain<'_> {
             .expect("There is always at least one commit")
     }
 
+    /// Append the means of the timed parts of the measured blocks to the file at `path`.
+    fn write_summary(&self, path: &Path) {
+        let mean = |part: fn(&BlockTimes) -> Duration| {
+            mean_millis(self.times.iter().map(part)).unwrap_or_default()
+        };
+        let blocks: Duration = self.times.iter().map(BlockTimes::block).sum();
+        if blocks.is_zero() {
+            return;
+        }
+
+        let transactions = self.times.len() * self.config.transactions_per_block;
+        let summary = Summary {
+            transactions_per_block: self.config.transactions_per_block,
+            zipf_exponent: self.config.zipf_exponent,
+            blocks: self.times.len(),
+            storage_access_critical_ms: mean(|times| times.storage_access),
+            storage_access_catch_up_ms: mean(|times| times.merkle_catch_up),
+            hashing_ms: mean(|times| times.hashing),
+            commit_ms: mean_millis(self.times.iter().filter_map(|times| times.commit)),
+            end_of_block_ms: mean(BlockTimes::end),
+            block_ms: mean(BlockTimes::block),
+            transactions_per_second: transactions as f64 / blocks.as_secs_f64(),
+        };
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap_or_else(|e| panic!("Failed to open {}: {e}", path.display()));
+        serde_json::to_writer(&mut file, &summary).expect("Writing the summary should succeed");
+        writeln!(file).expect("Writing the summary should succeed");
+    }
+
     /// Bytes `dir` occupies on disk, counting hard-linked files once.
     fn disk_usage(&self, dir: &Path) -> u64 {
         disk_usage(dir)
@@ -1099,14 +1269,9 @@ impl Chain<'_> {
                 }
             };
 
-            let index = if step.mirrored {
-                mirror(step.database)
-            } else {
-                step.database
-            };
             let database = self
                 .registry
-                .database_mut(index)
+                .database_mut(step.database)
                 .expect("The database index should be valid");
             apply_operation(
                 database,
@@ -1118,31 +1283,26 @@ impl Chain<'_> {
     }
 }
 
-/// Fail if the prepopulated accounts are not where the transfers look for them.
+/// Whether the prepopulated accounts are where the transfers look for them.
 ///
 /// A kept repository is reused on its shape alone, so this catches a change to [`Account::new`]
 /// (such as a `rand` bump changing `SmallRng`'s output) that would otherwise make every transfer
 /// access accounts that are not there, and silently measure a different workload.
-fn check_accounts(registry: &Reg, config: &Config, bench_dir: &Path) {
+fn has_accounts(registry: &Reg, config: &Config) -> bool {
     let database = registry
         .database(ETH_ACCOUNTS_DB)
         .expect("The database index should be valid");
-    for index in [0, config.shape.eth_account_count - 1] {
-        let account = Account::new(index);
-        let found = database
-            .exists(&account.info)
-            .expect("The existence check should succeed")
-            && database
-                .exists(&account.balance)
-                .expect("The existence check should succeed");
-        assert!(
-            found,
-            "Account {index} is not in {}. The prepopulated repository is probably stale: delete \
-             it from {} and run again.",
-            DATABASE_NAMES[ETH_ACCOUNTS_DB],
-            bench_dir.display(),
-        );
-    }
+    [0, config.shape.eth_account_count - 1]
+        .into_iter()
+        .all(|index| {
+            let account = Account::new(index);
+            database
+                .exists(&account.info)
+                .expect("The existence check should succeed")
+                && database
+                    .exists(&account.balance)
+                    .expect("The existence check should succeed")
+        })
 }
 
 /// The directory holding the benchmark's repositories.
@@ -1252,22 +1412,34 @@ fn main() {
     );
 
     let workload = Workload::new(&mut rand::rng(), config.transactions_per_block);
-    let manifest = prepopulated(&bench_dir.path, &config, &workload);
+    let run_dir = bench_dir.run();
+    let mut manifest = prepopulated(&bench_dir.path, &config, &workload);
+    let (mut repo, mut registry) = open_run(&bench_dir, &manifest);
+    if !has_accounts(&registry, &config) {
+        eprintln!(
+            "Deleting the prepopulated repository at {}: it does not hold the accounts of the \
+             transfers.",
+            bench_dir.path.join(PREPOPULATED_DIR).display()
+        );
+        drop(registry);
+        drop(repo);
+        remove_dir(&run_dir);
+        manifest = build_prepopulated(&bench_dir.path, &config, &workload);
+        (repo, registry) = open_run(&bench_dir, &manifest);
+        assert!(
+            has_accounts(&registry, &config),
+            "The prepopulated repository should hold the accounts of the transfers"
+        );
+    }
     for (name, count) in DATABASE_NAMES.iter().zip(&manifest.key_counts) {
         eprintln!("Populated {name} with {count} keys.");
     }
 
-    let run_dir = bench_dir.run();
-    build_run_repo(&bench_dir.path.join(PREPOPULATED_DIR), &run_dir);
-    let repo = DirectoryManager::new(&run_dir).expect("Failed to create directory manager");
-    let mut registry = Reg::checkout(repo.clone(), manifest.commit_id)
-        .expect("Checking out the prepopulated commit should succeed");
     for size in DATABASE_COUNT + 1..=REGISTRY_SIZE {
         registry
             .resize_tick(size)
-            .expect("Adding the mirrors should succeed");
+            .expect("Adding the backups should succeed");
     }
-    check_accounts(&registry, &config, &bench_dir.path);
 
     let mut chain = Chain {
         config: &config,
@@ -1281,6 +1453,7 @@ fn main() {
         block_number: 0,
         blocks_since_checkout: 0,
         rng: rand::rng(),
+        accounts: Accounts::new(&config),
         times: Vec::new(),
         checkout_times: Vec::new(),
         gc_times: Vec::new(),
@@ -1288,6 +1461,7 @@ fn main() {
 
     chain.last_committed_size = chain.committed_size();
     config.print();
+    config.print_accounts(&chain.accounts);
 
     for measured in [false, true] {
         let count = if measured {
@@ -1301,4 +1475,7 @@ fn main() {
     }
 
     chain.print_summary();
+    if let Some(path) = std::env::var_os("JSON_OUT") {
+        chain.write_summary(Path::new(&path));
+    }
 }

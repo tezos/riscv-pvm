@@ -20,3 +20,7 @@ node_modules
 
 # Space harness samples, written by `make -C durable-storage space-metrics`
 space-samples.jsonl
+
+# Etherlink lifecycle benchmark summaries, written by
+# `make -C durable-storage etherlink-lifecycle-metrics`
+etherlink-samples.jsonl

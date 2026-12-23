@@ -8,6 +8,7 @@ use comfy_table::Table;
 use comfy_table::presets::ASCII_MARKDOWN;
 use kernel_bench_utils::datadog::Gauge;
 
+use crate::EtherlinkRun;
 use crate::PREFIX;
 
 /// Render the gauges as a markdown table.
@@ -51,6 +52,49 @@ pub(crate) fn table(gauges: &[Gauge]) -> String {
     table.to_string()
 }
 
+/// Render the runs of the Etherlink lifecycle benchmark as a markdown table, one row per run,
+/// named after how its accounts were drawn.
+///
+/// Timings are the means over the run's measured blocks, in milliseconds.
+pub(crate) fn etherlink_table(runs: &[EtherlinkRun]) -> String {
+    let mut table = Table::new();
+    table.load_style(ASCII_MARKDOWN);
+
+    table.set_header(vec![
+        "Accounts",
+        "Storage access, critical (ms)",
+        "Storage access, catch-up (ms)",
+        "Hashing (ms)",
+        "Commit (ms)",
+        "End of block (ms)",
+        "Total (ms)",
+        "TPS",
+    ]);
+
+    let millis = |value: f64| format!("{value:.2}");
+
+    for run in runs {
+        let accounts = if run.zipf_exponent.unwrap_or_default() == 0.0 {
+            "Uniform"
+        } else {
+            "Skewed"
+        };
+
+        table.add_row(vec![
+            accounts.to_owned(),
+            millis(run.storage_access_critical_ms),
+            millis(run.storage_access_catch_up_ms),
+            millis(run.hashing_ms),
+            run.commit_ms.map_or_else(|| "-".to_owned(), millis),
+            millis(run.end_of_block_ms),
+            millis(run.block_ms),
+            format!("**{:.0}**", run.transactions_per_second),
+        ]);
+    }
+
+    table.to_string()
+}
+
 /// How a gauge's value reads to a person, as the value and the unit it is now in.
 ///
 /// Byte counts become MiB: in bytes they run to eight digits, and nobody compares those across
@@ -74,6 +118,29 @@ mod tests {
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             unit: unit.to_owned(),
         }
+    }
+
+    /// Each run is a row named after how its accounts were drawn, with the throughput in bold.
+    #[test]
+    fn etherlink_table_has_a_row_per_run() {
+        let run = |zipf_exponent| EtherlinkRun {
+            transactions_per_block: 10_000,
+            zipf_exponent,
+            storage_access_critical_ms: 12.345,
+            storage_access_catch_up_ms: 1.0,
+            hashing_ms: 2.0,
+            commit_ms: Some(3.0),
+            end_of_block_ms: 5.0,
+            block_ms: 18.345,
+            transactions_per_second: 54_511.6,
+        };
+
+        let rendered = etherlink_table(&[run(Some(0.0)), run(Some(0.7)), run(None)]);
+
+        assert_eq!(rendered.matches("| Uniform ").count(), 2, "{rendered}");
+        assert_eq!(rendered.matches("| Skewed ").count(), 1, "{rendered}");
+        assert!(rendered.contains("12.35"), "{rendered}");
+        assert!(rendered.contains("**54512**"), "{rendered}");
     }
 
     /// One run of one shape: the tags are the same on every row, so the column is left out and

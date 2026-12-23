@@ -8,6 +8,9 @@
 //! retaining a commit costs, and how much of a commit's bytes are shared with the previous one.
 //! They are read from the harness's `--json-out` samples.
 //!
+//! The Etherlink lifecycle benchmark's block timings and throughput are read from the summaries it
+//! appends to `JSON_OUT`, one per run.
+//!
 //! The metrics are printed, one per line by default and as a table with `--markdown`, which is what
 //! a pull request comment carries.
 
@@ -21,6 +24,7 @@ use clap::Parser;
 use clap::Subcommand;
 use kernel_bench_utils::datadog::Gauge;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 mod markdown;
 
@@ -55,6 +59,31 @@ enum Command {
         /// Path to the JSON-lines samples file.
         samples: PathBuf,
     },
+
+    /// Collect block timings from the summaries the Etherlink lifecycle benchmark appends to
+    /// `JSON_OUT`.
+    EtherlinkLifecycle {
+        /// Path to the JSON-lines summaries file.
+        samples: PathBuf,
+    },
+}
+
+/// The summary of one run of the Etherlink lifecycle benchmark.
+#[derive(Debug, Deserialize)]
+struct EtherlinkRun {
+    transactions_per_block: usize,
+
+    /// `None` when the accounts were drawn uniformly, which is what an exponent of zero does too.
+    zipf_exponent: Option<f64>,
+    storage_access_critical_ms: f64,
+    storage_access_catch_up_ms: f64,
+    hashing_ms: f64,
+
+    /// `None` when no measured block committed.
+    commit_ms: Option<f64>,
+    end_of_block_ms: f64,
+    block_ms: f64,
+    transactions_per_second: f64,
 }
 
 /// The parts of a `gc_space` sample this tool reads.
@@ -91,6 +120,17 @@ fn main() -> Result<()> {
 
     let gauges = match &cli.command {
         Command::Space { samples } => space_gauges(samples, &cli.shape)?,
+        Command::EtherlinkLifecycle { samples } => {
+            let runs: Vec<EtherlinkRun> = read_json_lines(samples)?;
+
+            // One row per run reads better than one per metric: the runs are what is compared.
+            if cli.markdown {
+                println!("{}", markdown::etherlink_table(&runs));
+                return Ok(());
+            }
+
+            etherlink_gauges(&runs, &cli.shape)
+        }
     };
 
     if cli.markdown {
@@ -112,6 +152,70 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Read a file holding one JSON value per line.
+fn read_json_lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+    let contents =
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+
+    let values: Vec<T> = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).context("parsing a sample"))
+        .collect::<Result<_>>()?;
+
+    anyhow::ensure!(!values.is_empty(), "{} holds no samples", path.display());
+
+    Ok(values)
+}
+
+/// The Etherlink lifecycle benchmark's metrics for every run, each tagged with the run's configuration.
+fn etherlink_gauges(runs: &[EtherlinkRun], shape: &str) -> Vec<Gauge> {
+    let mut gauges = Vec::new();
+
+    for run in runs {
+        let tags = vec![
+            format!("shape:{shape}"),
+            format!("transactions_per_block:{}", run.transactions_per_block),
+            format!("zipf_exponent:{}", run.zipf_exponent.unwrap_or_default()),
+        ];
+
+        let timings = [
+            (
+                "storage_access_critical",
+                Some(run.storage_access_critical_ms),
+            ),
+            (
+                "storage_access_catch_up",
+                Some(run.storage_access_catch_up_ms),
+            ),
+            ("hashing", Some(run.hashing_ms)),
+            ("commit", run.commit_ms),
+            ("end_of_block", Some(run.end_of_block_ms)),
+            ("block", Some(run.block_ms)),
+        ];
+
+        for (name, value) in timings {
+            let Some(value) = value else { continue };
+
+            gauges.push(Gauge {
+                name: format!("{PREFIX}.etherlink.{name}"),
+                value,
+                tags: tags.clone(),
+                unit: "ms".to_owned(),
+            });
+        }
+
+        gauges.push(Gauge {
+            name: format!("{PREFIX}.etherlink.transactions_per_second"),
+            value: run.transactions_per_second,
+            tags,
+            unit: "tps".to_owned(),
+        });
+    }
+
+    gauges
 }
 
 /// Derive the space metrics from a run's samples.
@@ -147,14 +251,7 @@ fn space_gauges(path: &Path, shape: &str) -> Result<Vec<Gauge>> {
         })
     }
 
-    let contents =
-        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-
-    let samples: Vec<Sample> = contents
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).context("parsing a sample"))
-        .collect::<Result<_>>()?;
+    let samples: Vec<Sample> = read_json_lines(path)?;
 
     let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
         anyhow::bail!("{} holds no samples", path.display());
