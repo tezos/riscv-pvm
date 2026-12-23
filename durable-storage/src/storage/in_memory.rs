@@ -155,32 +155,29 @@ impl WriteableKeyValueStore for InMemoryKeyValueStore {
         self.try_clone()
     }
 
-    /// Stores the body, and discards the edges.
+    /// Stores the body, and discards the edges and the commit it was written by.
     ///
-    /// Edges exist so that node bodies can be collected from a store that outlives the states
+    /// Both exist so that node bodies can be collected from a store that outlives the states
     /// written to it. Nothing collects from an in-memory store - a commit here is a copy, and the
     /// whole thing goes when the process does - so recording them would cost memory proportional to
     /// the tree and buy nothing.
-    fn node_set(
+    fn node_store(
         &self,
         key: impl AsRef<[u8]>,
         data: impl AsRef<[u8]>,
         _children: impl IntoIterator<Item = Hash>,
+        _seq: crate::journal::Seq,
     ) -> Result<(), OperationalError> {
         self.blob_set(key, data)
     }
 
-    fn node_delete(&self, key: impl AsRef<[u8]>) -> Result<(), OperationalError> {
-        self.blob_delete(key)
+    /// Nothing is buffered.
+    fn node_flush(&self) -> Result<(), OperationalError> {
+        Ok(())
     }
 
-    /// Discards the record, for the same reason as [`InMemoryKeyValueStore::edge_set`].
-    fn node_written_at(
-        &self,
-        _seq: crate::journal::Seq,
-        _key: impl AsRef<[u8]>,
-    ) -> Result<(), OperationalError> {
-        Ok(())
+    fn node_delete(&self, key: impl AsRef<[u8]>) -> Result<(), OperationalError> {
+        self.blob_delete(key)
     }
 
     fn blob_set(

@@ -106,30 +106,30 @@ pub trait WriteableKeyValueStore: ReadableKeyValueStore<Merkle = MerkleWorker<Se
     /// Attempt to make a copy of the key-value store.
     fn try_clone(&self, repo: &Self::Repo) -> Result<Self, OperationalError>;
 
-    /// Register a Merkle node body under its hash, with the edges into the children it names.
+    /// Register a Merkle node body under its hash, with the edges into the children it names, as
+    /// belonging to the commit at `seq`.
     ///
-    /// One call rather than one per record: the body and the edges into it belong to the same node,
-    /// and a store able to apply them together should. `children` are the children an edge is
-    /// recorded from - an empty tree is never stored, so none is among them.
-    fn node_set(
+    /// One call rather than one per record: the records belong to the same node, and a store able
+    /// to apply them together should. `children` are the children an edge is recorded from - an
+    /// empty tree is never stored, so none is among them. Recording `seq` is what makes collection
+    /// proportional to the garbage rather than to the store: a round scans only the nodes whose
+    /// commit it is dropping, and never looks at one a retained commit wrote.
+    ///
+    /// A store may buffer the records until [`WriteableKeyValueStore::node_flush`], or until a
+    /// commit is published.
+    fn node_store(
         &self,
         key: impl AsRef<[u8]>,
         data: impl AsRef<[u8]>,
         children: impl IntoIterator<Item = Hash>,
+        seq: crate::journal::Seq,
     ) -> Result<(), OperationalError>;
+
+    /// Write the records [`WriteableKeyValueStore::node_store`] has buffered.
+    fn node_flush(&self) -> Result<(), OperationalError>;
 
     /// Deletes the Merkle node body associated with the given hash.
     fn node_delete(&self, key: impl AsRef<[u8]>) -> Result<(), OperationalError>;
-
-    /// Record the node under `key` as belonging to the commit at `seq`.
-    ///
-    /// What makes collection proportional to the garbage rather than to the store: a round scans
-    /// only the nodes whose commit it is dropping, and never looks at one a retained commit wrote.
-    fn node_written_at(
-        &self,
-        seq: crate::journal::Seq,
-        key: impl AsRef<[u8]>,
-    ) -> Result<(), OperationalError>;
 
     /// Register data under a blob key.
     fn blob_set(
