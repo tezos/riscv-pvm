@@ -1190,9 +1190,9 @@ dependencies = [
 
 [[package]]
 name = "datadog-api-client"
-version = "0.38.0"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c0cbca4b6252524b94a16f45dfe44097752fc7fef23d006539705a84507be3a"
+checksum = "444d17f7ef35a018d10d402ec875b29e18ae838a67d4867c052e0e2fc9d24595"
 dependencies = [
  "async-stream",
  "chrono",
@@ -1298,7 +1298,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -4207,7 +4207,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
